@@ -1,0 +1,79 @@
+/// Diagnostic error types and source-location helpers for the `wat` crate.
+namespace wat
+
+/// Classification of lexing, parsing, resolution, and encoding errors produced by `wat`.
+@derive(Copy, Eq, Show)
+pub enum WatErrorKind {
+    InvalidUtf8,
+    UnexpectedEof,
+    UnterminatedBlockComment,
+    UnterminatedString,
+    InvalidStringEscape,
+    InvalidStringChar,
+    InvalidUnicodeEscape,
+    ConfusingUnicode,
+    InvalidNumber,
+    NumberOutOfRange,
+    EmptyId,
+    UnexpectedToken,
+    UnknownInstruction,
+    MaxDepthExceeded,
+    InvalidAlignment,
+    DuplicateIdentifier,
+    UnknownIdentifier,
+    ImportAfterDefinition,
+    TypeMismatch,
+    LabelMismatch,
+    InvalidModule,
+}
+
+/// Structured diagnostic returned on any failure in lexing, parsing, resolving, or encoding WAT.
+@derive(Eq, Show)
+pub struct WatError {
+    pub line: u64,
+    pub col: u64,
+    pub byte_offset: u64,
+    pub kind: WatErrorKind,
+    pub message: str,
+}
+
+/// Compute 1-based `(line, col)` at `offset` within UTF-8 byte slice `src`.
+pub fn line_col_at(src: [u8], offset: u64) -> (u64, u64) {
+    let limit: u64 = if offset < src.len { offset } else { src.len }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        if src[i] == 10u8 {
+            line += 1u64
+            col = 1u64
+        } else {
+            col += 1u64
+        }
+        i += 1u64
+    }
+    (line, col)
+}
+
+/// Construct a `WatError` with computed `(line, col)` from `src` and `byte_offset`.
+priv fn make_error(src: [u8], byte_offset: u64, kind: WatErrorKind, message: str) -> WatError {
+    let (line, col) = line_col_at(src, byte_offset)
+    WatError {
+        line,
+        col,
+        byte_offset,
+        kind,
+        message: message.clone(),
+    }
+}
+
+/// Construct a `WatError` when no source slice is available (e.g. direct `resolve_module` call).
+priv fn make_error_at(byte_offset: u64, kind: WatErrorKind, message: str) -> WatError {
+    WatError {
+        line: 1u64,
+        col: byte_offset + 1u64,
+        byte_offset,
+        kind,
+        message: message.clone(),
+    }
+}

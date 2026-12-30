@@ -1,0 +1,226 @@
+/// Unit tests for `wat` lexer, nested comments, string escapes, identifiers,
+/// integers, decimal floats, hexfloats, and NaN payload bounds (ported from `wasm-tools/crates/wast`).
+namespace wat
+
+priv fn lex_err_kind(s: str) -> Option<WatErrorKind> {
+    try {
+        let _ = lex_tokens(s, DEFAULT_MAX_DEPTH)?
+        .None
+    } catch {
+        WatError { kind, .. } => .Some(kind)
+    }
+}
+
+priv fn f32_bits_of(s: str) -> u32 fails { WatError } {
+    let toks: Vec<Token> = lex_tokens(s, DEFAULT_MAX_DEPTH)?
+    assert toks.len() == 2u64
+    parse_f32_bits(s, toks[0u64])?
+}
+
+priv fn f64_bits_of(s: str) -> u64 fails { WatError } {
+    let toks: Vec<Token> = lex_tokens(s, DEFAULT_MAX_DEPTH)?
+    assert toks.len() == 2u64
+    parse_f64_bits(s, toks[0u64])?
+}
+
+priv fn f32_err(s: str) -> bool {
+    let r: Result<u32, WatError> = try f32_bits_of(s)
+    r.is_err()
+}
+
+priv fn f64_err(s: str) -> bool {
+    let r: Result<u64, WatError> = try f64_bits_of(s)
+    r.is_err()
+}
+
+test "lexer skips whitespace, line comments, and nested block comments" {
+    let src: str = "  ;; line comment\n(; outer (; inner (;;);) still outer ;) (\t\r\nmodule;;eof"
+    let toks: Vec<Token> = lex_tokens(src, DEFAULT_MAX_DEPTH)?
+    assert toks.len() == 3u64
+    assert toks[0u64].kind == .LParen
+    assert toks[1u64].kind == .Keyword
+    assert toks[2u64].kind == .Eof
+}
+
+test "lexer rejects dangling block comments and enforces nesting depth" {
+    // Ported from wast/tests/parse-fail/block1..3.wat
+    assert lex_err_kind("(;") == .Some(.UnterminatedBlockComment)
+    assert lex_err_kind("(; (;;)") == .Some(.UnterminatedBlockComment)
+    assert lex_err_kind("(; ;") == .Some(.UnterminatedBlockComment)
+
+    // Exceeding custom max_depth in nested block comments
+    let deep_ok: Result<Vec<Token>, WatError> = try lex_tokens("(; (; ;) ;)", 2u64)
+    assert deep_ok.is_ok()
+    let deep_err: Result<Vec<Token>, WatError> = try lex_tokens("(; (; (; ;) ;) ;)", 2u64)
+    assert deep_err.is_err()
+}
+
+test "lexer handles full WebAssembly idchar set and quoted identifiers" {
+    let src: str = r#"$a $0 $foo.bar-baz_1!#$%&'*+/:<=>?@\^`|~ $"hello world" $"a\20b""#
+    let toks: Vec<Token> = lex_tokens(src, DEFAULT_MAX_DEPTH)?
+    assert toks.len() == 6u64
+    assert decode_id(src, toks[0u64])? == "a"
+    assert decode_id(src, toks[1u64])? == "0"
+    assert decode_id(src, toks[2u64])? == r#"foo.bar-baz_1!#$%&'*+/:<=>?@\^`|~"#
+    assert decode_id(src, toks[3u64])? == "hello world"
+    assert decode_id(src, toks[4u64])? == "a b"
+
+    assert lex_err_kind(r#"$"#) == .Some(.EmptyId)
+    let empty_quoted: Vec<Token> = lex_tokens(r#"$"""#, DEFAULT_MAX_DEPTH)?
+    let empty_res: Result<str, WatError> = try decode_id(r#"$"""#, empty_quoted[0u64])
+    assert empty_res.is_err()
+
+    // Invalid UTF-8 inside quoted id ($"\ff")
+    let bad_utf8_toks: Vec<Token> = lex_tokens(r#"$"\ff""#, DEFAULT_MAX_DEPTH)?
+    let bad_utf8_res: Result<str, WatError> = try decode_id(r#"$"\ff""#, bad_utf8_toks[0u64])
+    assert bad_utf8_res.is_err()
+}
+
+test "lexer decodes string escapes including raw bytes and unicode scalars" {
+    let src: str = "\"\\t\\n\\r\\\"\\'\\\\\\00\\ff\\de\\ad\\u{41}\\u{e9}\\u{1_f600}\""
+    let toks: Vec<Token> = lex_tokens(src, DEFAULT_MAX_DEPTH)?
+    assert toks.len() == 2u64
+    let raw: Vec<u8> = decode_string_bytes(src, toks[0u64])?
+    let want: Vec<u8> = [
+        0x09u8, 0x0Au8, 0x0Du8, 0x22u8, 0x27u8, 0x5Cu8,
+        0x00u8, 0xFFu8, 0xDEu8, 0xADu8,
+        0x41u8,
+        0xC3u8, 0xA9u8,
+        0xF0u8, 0x9Fu8, 0x98u8, 0x80u8,
+    ]
+    assert raw == want
+
+    // Raw non-UTF8 bytes must fail decode_utf8_string
+    let utf8_res: Result<str, WatError> = try decode_utf8_string(src, toks[0u64])
+    assert utf8_res.is_err()
+}
+
+test "lexer rejects malformed strings and confusing bidi unicode (wast parse-fail vectors)" {
+    assert lex_err_kind("\"") == .Some(.UnterminatedString)
+    assert lex_err_kind("\"\\") == .Some(.UnterminatedString)
+    assert lex_err_kind("\"\\x\"") == .Some(.InvalidStringEscape)
+    assert lex_err_kind("\"\\0\"") == .Some(.InvalidStringEscape)
+    assert lex_err_kind("\"\\u\"") == .Some(.InvalidUnicodeEscape)
+    assert lex_err_kind("\"\\u{\"") == .Some(.InvalidUnicodeEscape)
+    assert lex_err_kind("\"\\u{3\"") == .Some(.InvalidUnicodeEscape)
+    assert lex_err_kind("\"\\u{x}\"") == .Some(.InvalidUnicodeEscape)
+    assert lex_err_kind("\"\\u{1_}\"") == .Some(.InvalidUnicodeEscape)
+    assert lex_err_kind("\"\\u{1__0}\"") == .Some(.InvalidUnicodeEscape)
+    assert lex_err_kind("\"\\u{d800}\"") == .Some(.InvalidUnicodeEscape)
+    assert lex_err_kind("\"\\u{110000}\"") == .Some(.InvalidUnicodeEscape)
+    assert lex_err_kind("\"\\u{ffffffff}\"") == .Some(.InvalidUnicodeEscape)
+
+    // Unescaped control character in string (0x01)
+    let ctrl_bytes: Vec<u8> = [34u8, 1u8, 34u8]
+    let ctrl_res: Result<Vec<Token>, WatError> = try lex_tokens(ctrl_bytes.view_of(), DEFAULT_MAX_DEPTH)
+    assert ctrl_res.is_err()
+
+    // Trojan-Source U+202E (E2 80 AE) inside line comment and string
+    let bidi_comment: Vec<u8> = [59u8, 59u8, 0xE2u8, 0x80u8, 0xAEu8]
+    let bidi_c_res: Result<Vec<Token>, WatError> = try lex_tokens(bidi_comment.view_of(), DEFAULT_MAX_DEPTH)
+    assert bidi_c_res.is_err()
+
+    let bidi_str: Vec<u8> = [34u8, 0xE2u8, 0x80u8, 0xAEu8, 34u8]
+    let bidi_s_res: Result<Vec<Token>, WatError> = try lex_tokens(bidi_str.view_of(), DEFAULT_MAX_DEPTH)
+    assert bidi_s_res.is_err()
+}
+
+test "integer decoding supports dec, hex, underscores, signed/unsigned bounds" {
+    let src: str = "0 42 1_000_000 0xdead_beef -2147483648 -0x8000_0000 +2147483647 4294967295"
+    let toks: Vec<Token> = lex_tokens(src, DEFAULT_MAX_DEPTH)?
+    assert parse_i32_tok(src, toks[0u64])? == 0i32
+    assert parse_i32_tok(src, toks[1u64])? == 42i32
+    assert parse_i32_tok(src, toks[2u64])? == 1000000i32
+    assert parse_i32_tok(src, toks[3u64])? == 0xDEAD_BEEFu32.to_i32()
+    assert parse_i32_tok(src, toks[4u64])? == std.i32.MIN
+    assert parse_i32_tok(src, toks[5u64])? == std.i32.MIN
+    assert parse_i32_tok(src, toks[6u64])? == std.i32.MAX
+    assert parse_i32_tok(src, toks[7u64])? == -1i32
+
+    let src64: str = "-9223372036854775808 0xffff_ffff_ffff_ffff +9223372036854775807"
+    let t64: Vec<Token> = lex_tokens(src64, DEFAULT_MAX_DEPTH)?
+    assert parse_i64_tok(src64, t64[0u64])? == std.i64.MIN
+    assert parse_i64_tok(src64, t64[1u64])? == -1i64
+    assert parse_i64_tok(src64, t64[2u64])? == std.i64.MAX
+
+    // Out-of-range i32 cases
+    let bad32: str = "-2147483649 +2147483648 0x1_0000_0000"
+    let tb: Vec<Token> = lex_tokens(bad32, DEFAULT_MAX_DEPTH)?
+    let r0: Result<i32, WatError> = try parse_i32_tok(bad32, tb[0u64])
+    let r1: Result<i32, WatError> = try parse_i32_tok(bad32, tb[1u64])
+    let r2: Result<i32, WatError> = try parse_i32_tok(bad32, tb[2u64])
+    assert r0.is_err() && r1.is_err() && r2.is_err()
+
+    // Unsigned u32 rejects signs
+    let signed_u: Vec<Token> = lex_tokens("+1 -1", DEFAULT_MAX_DEPTH)?
+    let ru0: Result<u32, WatError> = try parse_u32_tok("+1 -1", signed_u[0u64])
+    let ru1: Result<u32, WatError> = try parse_u32_tok("+1 -1", signed_u[1u64])
+    assert ru0.is_err() && ru1.is_err()
+}
+
+test "hexfloat f32 and f64 match wast reference bit patterns" {
+    // Upstream wast/src/token.rs hex_strtof vectors
+    assert f32_bits_of("0x0")? == 0u32
+    assert f32_bits_of("0x0.0")? == 0u32
+    assert f32_bits_of("0x0.0p2354")? == 0u32
+    assert f32_bits_of("-0x0")? == 0x8000_0000u32
+    assert f32_bits_of("0xf32")? == 0x4573_2000u32
+    assert f32_bits_of("0x0.f32")? == 0x3F73_2000u32
+    assert f32_bits_of("0x1.2")? == 0x3F90_0000u32
+    assert f32_bits_of("0x1.8p+2")? == 0x40C0_0000u32
+    assert f32_bits_of("0x0.00000100000000000p-126")? == 0u32
+    assert f32_bits_of("0x1.fffff4p-106")? == 0x0AFF_FFFAu32
+    assert f32_bits_of("0xfffff98p-133")? == 0x0AFF_FFFAu32
+    assert f32_bits_of("0x0.081p023")? == 0x4881_0000u32
+    assert f32_bits_of("0x1.00000100000000000p-50")? == 0x2680_0000u32
+
+    // f64 hexfloats (normal, negative, smallest subnormal, ties-to-even)
+    assert f64_bits_of("0x1.8p+2")? == 0x4018_0000_0000_0000u64
+    assert f64_bits_of("-0x0.0")? == 0x8000_0000_0000_0000u64
+    assert f64_bits_of("-0x1p-1074")? == 0x8000_0000_0000_0001u64
+    assert f64_bits_of("0x1_0.8_0p+0")? == 0x4030_8000_0000_0000u64
+
+    // Overflow to infinity must fail
+    assert f32_err("0x1p128")
+    assert f64_err("0x1p1024")
+    assert f32_err("1e40")
+    assert f64_err("1e400")
+}
+
+test "special float forms inf, nan, canonical, arithmetic, and nan:0x payloads" {
+    assert f32_bits_of("inf")? == 0x7F80_0000u32
+    assert f32_bits_of("+inf")? == 0x7F80_0000u32
+    assert f32_bits_of("-inf")? == 0xFF80_0000u32
+    assert f32_bits_of("nan")? == 0x7FC0_0000u32
+    assert f32_bits_of("-nan")? == 0xFFC0_0000u32
+    assert f32_bits_of("nan:canonical")? == 0x7FC0_0000u32
+    assert f32_bits_of("-nan:canonical")? == 0xFFC0_0000u32
+    assert f32_bits_of("nan:arithmetic")? == 0x7FC0_0000u32
+    assert f32_bits_of("nan:0x1")? == 0x7F80_0001u32
+    assert f32_bits_of("nan:0x7f_ffff")? == 0x7FFF_FFFFu32
+    assert f32_bits_of("-nan:0x20_0000")? == 0xFFA0_0000u32
+
+    // Upstream wast/src/token.rs nan_payload_range rejections for f32
+    assert f32_err("nan:0x0")
+    assert f32_err("nan:0x800000")
+    assert f32_err("nan:0xffffff")
+
+    assert f64_bits_of("inf")? == 0x7FF0_0000_0000_0000u64
+    assert f64_bits_of("-inf")? == 0xFFF0_0000_0000_0000u64
+    assert f64_bits_of("nan")? == 0x7FF8_0000_0000_0000u64
+    assert f64_bits_of("nan:canonical")? == 0x7FF8_0000_0000_0000u64
+    assert f64_bits_of("nan:arithmetic")? == 0x7FF8_0000_0000_0000u64
+    assert f64_bits_of("nan:0x1")? == 0x7FF0_0000_0000_0001u64
+    assert f64_bits_of("nan:0x8000000000000")? == 0x7FF8_0000_0000_0000u64
+    assert f64_bits_of("nan:0xfffffffffffff")? == 0x7FFF_FFFF_FFFF_FFFFu64
+
+    // Upstream nan_payload_range rejections for f64
+    assert f64_err("nan:0x0")
+    assert f64_err("nan:0xffffffffffffff")
+
+    // Decimal floats including trailing dot and negative zero
+    assert f32_bits_of("1.")? == 0x3F80_0000u32
+    assert f32_bits_of("-0.0")? == 0x8000_0000u32
+    assert f64_bits_of("1.e2")? == 0x4059_0000_0000_0000u64
+    assert f64_bits_of("1_000.5_0")? == 0x408F_4400_0000_0000u64
+}

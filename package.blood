@@ -1,0 +1,10 @@
+/// `wat`: pure-Blood WebAssembly Text Format (`.wat`) lexer, parser, folded S-expression
+/// desugarer, lexical/module name resolver, and canonical WebAssembly 1.0/2.0 binary assembler.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, compatible with
+/// native LLVM, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "wat"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

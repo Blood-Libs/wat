@@ -1,0 +1,988 @@
+/// WebAssembly WAT de-inlining, type synthesis & deduplication, module index-space
+/// registration, local resolution, and lexical label resolution.
+namespace wat
+
+/// Pure deterministic SipHash-1-3 key for HashDoS-hardened identifier and signature maps (`caps: []`).
+priv fn wat_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x77u8, 0x61u8, 0x74u8, 0x2Du8, 0x62u8, 0x6Cu8, 0x6Fu8, 0x6Fu8,
+        0x64u8, 0x2Du8, 0x30u8, 0x2Eu8, 0x31u8, 0x2Eu8, 0x30u8, 0x5Au8,
+    ])
+}
+
+/// One WebAssembly index space (types, funcs, tables, memories, globals, elems, datas, or locals).
+priv struct Namespace {
+    priv names: std.SecureMap<str, u32>,
+    priv gensyms: std.SecureMap<u32, u32>,
+    priv count: u32,
+}
+
+priv fn Namespace.new() -> Namespace {
+    let key: std.crypto.SipKey = wat_sip_key()
+    Namespace {
+        names: std.SecureMap.with_key(key),
+        gensyms: std.SecureMap.with_key(key),
+        count: 0u32,
+    }
+}
+
+priv fn Namespace.alloc(mut ns: Namespace) -> u32 {
+    let idx: u32 = ns.count
+    ns.count += 1u32
+    idx
+}
+
+priv fn Namespace.register(
+    mut ns: Namespace,
+    id: Option<str>,
+    id_offset: u64,
+    gensym: u32,
+    desc: str,
+) -> u32 fails { WatError } {
+    let idx: u32 = ns.alloc()
+    if id is .Some(name) {
+        if ns.names.contains(name) {
+            fail make_error_at(id_offset, .DuplicateIdentifier, "duplicate $desc identifier `$$$name`")
+        }
+        ns.names.insert(name.clone(), idx)
+    }
+    if gensym != 0u32 {
+        ns.gensyms.insert(gensym, idx)
+    }
+    idx
+}
+
+priv fn Namespace.resolve(ns: Namespace, idx: Index, desc: str) -> Index fails { WatError } {
+    match idx {
+        .Num(n) => .Num(n),
+        .Id { name, offset } => {
+            if ns.names.get_cloned(name) is .Some(n) {
+                .Num(n)
+            } else {
+                fail make_error_at(offset, .UnknownIdentifier, "unknown $desc identifier `$$$name`")
+            }
+        }
+        .Gensym(g) => {
+            if ns.gensyms.get_cloned(g) is .Some(n) {
+                .Num(n)
+            } else {
+                fail make_error_at(0u64, .InvalidModule, "internal error: unresolved $desc symbol")
+            }
+        }
+    }
+}
+
+/// Build an injective byte key for a function signature `(params, results)` using `0xFF` separator.
+priv fn func_sig_key(params: [ValType], results: [ValType]) -> Vec<u8> {
+    let key: Vec<u8> = Vec.with_capacity(params.len + results.len + 1u64)
+    for p in params {
+        key.push(p.as_byte())
+    }
+    key.push(0xFFu8)
+    for r in results {
+        key.push(r.as_byte())
+    }
+    key
+}
+
+/// Extract parameter `ValType`s from a `FuncType`.
+priv fn param_valtypes(ft: FuncType) -> Vec<ValType> {
+    let out: Vec<ValType> = Vec.with_capacity(ft.params.len())
+    for p in ft.params {
+        out.push(p.ty)
+    }
+    out
+}
+
+/// Phase 1: de-inline `(export ...)`, `(import ...)`, inline `(memory (data ...))`,
+/// and inline `(table <reftype> (elem ...))`, then verify imports precede definitions.
+priv fn deinline_fields(move raw_fields: Vec<ModuleField>) -> Vec<ModuleField> fails { WatError } {
+    let out: Vec<ModuleField> = Vec.with_capacity(raw_fields.len())
+    let next_sym: u32 = 1u32
+
+    for field in move raw_fields {
+        match field {
+            .Func(f) => {
+                let sym: u32 = f.gensym
+                if !f.exports.is_empty() && sym == 0u32 {
+                    sym = next_sym
+                    next_sym += 1u32
+                }
+                for exp_name in move f.exports {
+                    out.push(.Export(Export {
+                        name: move exp_name,
+                        kind: .Func,
+                        index: .Gensym(sym),
+                        offset: f.offset,
+                    }))
+                }
+                match f.body {
+                    .Import { module, name } => {
+                        out.push(.Import(Import {
+                            module: move module,
+                            name: move name,
+                            id: move f.id,
+                            id_offset: f.id_offset,
+                            gensym: sym,
+                            kind: .Func(move f.ty),
+                            offset: f.offset,
+                        }))
+                    }
+                    .Defined { locals, body } => {
+                        out.push(.Func(Func {
+                            id: move f.id,
+                            id_offset: f.id_offset,
+                            gensym: sym,
+                            exports: [],
+                            ty: move f.ty,
+                            body: .Defined { locals: move locals, body: move body },
+                            offset: f.offset,
+                        }))
+                    }
+                }
+            }
+
+            .Table(t) => {
+                let sym: u32 = t.gensym
+                let needs_sym: bool = !t.exports.is_empty()
+                if t.kind is .Inline { .. } {
+                    needs_sym = true
+                }
+                if needs_sym && sym == 0u32 {
+                    sym = next_sym
+                    next_sym += 1u32
+                }
+                for exp_name in move t.exports {
+                    out.push(.Export(Export {
+                        name: move exp_name,
+                        kind: .Table,
+                        index: .Gensym(sym),
+                        offset: t.offset,
+                    }))
+                }
+                match t.kind {
+                    .Import { module, name, ty } => {
+                        out.push(.Import(Import {
+                            module: move module,
+                            name: move name,
+                            id: move t.id,
+                            id_offset: t.id_offset,
+                            gensym: sym,
+                            kind: .Table(ty),
+                            offset: t.offset,
+                        }))
+                    }
+                    .Normal(ty) => {
+                        out.push(.Table(Table {
+                            id: move t.id,
+                            id_offset: t.id_offset,
+                            gensym: sym,
+                            exports: [],
+                            kind: .Normal(ty),
+                            offset: t.offset,
+                        }))
+                    }
+                    .Inline { elem, is64, shared, payload } => {
+                        let count: u64 = match payload {
+                            .FuncIndices(v) => v.len(),
+                            .Exprs { items, .. } => items.len(),
+                        }
+                        let tt: TableType = TableType {
+                            limits: Limits { min: count, max: .Some(count), shared, is64 },
+                            elem,
+                        }
+                        let off_instr: Instr = if is64 { .I64Const(0i64) } else { .I32Const(0i32) }
+                        out.push(.Elem(Elem {
+                            id: .None,
+                            id_offset: t.offset,
+                            mode: .Active { table: .Some(.Gensym(sym)), offset: [off_instr] },
+                            payload: move payload,
+                            offset: t.offset,
+                        }))
+                        out.push(.Table(Table {
+                            id: move t.id,
+                            id_offset: t.id_offset,
+                            gensym: sym,
+                            exports: [],
+                            kind: .Normal(tt),
+                            offset: t.offset,
+                        }))
+                    }
+                }
+            }
+
+            .Memory(m) => {
+                let sym: u32 = m.gensym
+                let needs_sym: bool = !m.exports.is_empty()
+                if m.kind is .Inline { .. } {
+                    needs_sym = true
+                }
+                if needs_sym && sym == 0u32 {
+                    sym = next_sym
+                    next_sym += 1u32
+                }
+                for exp_name in move m.exports {
+                    out.push(.Export(Export {
+                        name: move exp_name,
+                        kind: .Memory,
+                        index: .Gensym(sym),
+                        offset: m.offset,
+                    }))
+                }
+                match m.kind {
+                    .Import { module, name, ty } => {
+                        out.push(.Import(Import {
+                            module: move module,
+                            name: move name,
+                            id: move m.id,
+                            id_offset: m.id_offset,
+                            gensym: sym,
+                            kind: .Memory(ty),
+                            offset: m.offset,
+                        }))
+                    }
+                    .Normal(ty) => {
+                        out.push(.Memory(Memory {
+                            id: move m.id,
+                            id_offset: m.id_offset,
+                            gensym: sym,
+                            exports: [],
+                            kind: .Normal(ty),
+                            offset: m.offset,
+                        }))
+                    }
+                    .Inline { is64, data } => {
+                        let byte_len: u64 = data.len()
+                        let pages: u64 = if byte_len == 0u64 { 0u64 } else { (byte_len + 65535u64) / 65536u64 }
+                        let mt: MemoryType = MemoryType {
+                            limits: Limits { min: pages, max: .Some(pages), shared: false, is64 },
+                        }
+                        let off_instr: Instr = if is64 { .I64Const(0i64) } else { .I32Const(0i32) }
+                        out.push(.Data(Data {
+                            id: .None,
+                            id_offset: m.offset,
+                            mode: .Active { memory: .Gensym(sym), offset: [off_instr] },
+                            bytes: move data,
+                            offset: m.offset,
+                        }))
+                        out.push(.Memory(Memory {
+                            id: move m.id,
+                            id_offset: m.id_offset,
+                            gensym: sym,
+                            exports: [],
+                            kind: .Normal(mt),
+                            offset: m.offset,
+                        }))
+                    }
+                }
+            }
+
+            .Global(g) => {
+                let sym: u32 = g.gensym
+                if !g.exports.is_empty() && sym == 0u32 {
+                    sym = next_sym
+                    next_sym += 1u32
+                }
+                for exp_name in move g.exports {
+                    out.push(.Export(Export {
+                        name: move exp_name,
+                        kind: .Global,
+                        index: .Gensym(sym),
+                        offset: g.offset,
+                    }))
+                }
+                match g.kind {
+                    .Import { module, name } => {
+                        out.push(.Import(Import {
+                            module: move module,
+                            name: move name,
+                            id: move g.id,
+                            id_offset: g.id_offset,
+                            gensym: sym,
+                            kind: .Global(g.ty),
+                            offset: g.offset,
+                        }))
+                    }
+                    .Defined(init) => {
+                        out.push(.Global(Global {
+                            id: move g.id,
+                            id_offset: g.id_offset,
+                            gensym: sym,
+                            exports: [],
+                            ty: g.ty,
+                            kind: .Defined(move init),
+                            offset: g.offset,
+                        }))
+                    }
+                }
+            }
+
+            other => out.push(move other),
+        }
+    }
+
+    // Enforce WebAssembly rule: all imports must precede non-import func/table/memory/global defs.
+    let saw_def: Option<str> = .None
+    for f in out {
+        match f {
+            .Import(imp) => {
+                if saw_def is .Some(kind_name) {
+                    fail make_error_at(imp.offset, .ImportAfterDefinition, "import after $kind_name definition")
+                }
+            }
+            .Func(_) => saw_def = .Some("function"),
+            .Table(_) => saw_def = .Some("table"),
+            .Memory(_) => saw_def = .Some("memory"),
+            .Global(_) => saw_def = .Some("global"),
+            _ => {}
+        }
+    }
+
+    out
+}
+
+/// Type-table deduplication state for Phase 2.
+priv struct TypeExpander {
+    priv sig_to_idx: std.SecureMap<Vec<u8>, u32>,
+    priv sigs: Vec<(Vec<ValType>, Vec<ValType>)>,
+    priv synth: Vec<ModuleField>,
+}
+
+priv fn TypeExpander.new() -> TypeExpander {
+    TypeExpander {
+        sig_to_idx: std.SecureMap.with_key(wat_sip_key()),
+        sigs: [],
+        synth: [],
+    }
+}
+
+priv fn TypeExpander.intern(mut ex: TypeExpander, move params: Vec<ValType>, move results: Vec<ValType>) -> u32 {
+    let key: Vec<u8> = func_sig_key(params.view_of(), results.view_of())
+    if ex.sig_to_idx.get_cloned(key) is .Some(existing) {
+        return existing
+    }
+    let idx: u32 = ex.sigs.len().to_u32()
+    ex.sig_to_idx.insert(move key, idx)
+
+    let synth_params: Vec<Param> = Vec.with_capacity(params.len())
+    for pt in params {
+        synth_params.push(Param { id: .None, id_offset: 0u64, ty: pt })
+    }
+    let synth_results: Vec<ValType> = results.clone()
+    ex.sigs.push((move params, move results))
+    ex.synth.push(.Type(TypeDef {
+        id: .None,
+        id_offset: 0u64,
+        func: FuncType { params: move synth_params, results: move synth_results },
+    }))
+    idx
+}
+
+priv fn TypeExpander.expand_type_use(mut ex: TypeExpander, move tu: TypeUse) -> TypeUse {
+    if tu.index.is_some() {
+        return tu
+    }
+    let idx: u32 = match tu.inline {
+        .Some(ft) => {
+            let p: Vec<ValType> = param_valtypes(ft)
+            let r: Vec<ValType> = ft.results.clone()
+            ex.intern(move p, move r)
+        }
+        .None => ex.intern([], []),
+    }
+    TypeUse { index: .Some(.Num(idx)), inline: move tu.inline, offset: tu.offset }
+}
+
+priv fn TypeExpander.expand_block_type(mut ex: TypeExpander, move bt: BlockType) -> BlockType {
+    if bt.ty.index.is_some() {
+        return bt
+    }
+    let needs_type_idx: bool = match bt.ty.inline {
+        .Some(ft) => ft.params.len() > 0u64 || ft.results.len() > 1u64,
+        .None => false,
+    }
+    if needs_type_idx {
+        let expanded_ty: TypeUse = ex.expand_type_use(move bt.ty)
+        BlockType { label: move bt.label, label_offset: bt.label_offset, ty: move expanded_ty }
+    } else {
+        bt
+    }
+}
+
+priv fn TypeExpander.expand_instrs(mut ex: TypeExpander, move instrs: Vec<Instr>) -> Vec<Instr> {
+    let out: Vec<Instr> = Vec.with_capacity(instrs.len())
+    for ins in move instrs {
+        let next: Instr = match ins {
+            .Block(bt) => .Block(ex.expand_block_type(move bt)),
+            .Loop(bt) => .Loop(ex.expand_block_type(move bt)),
+            .If(bt) => .If(ex.expand_block_type(move bt)),
+            .CallIndirect(ci) => {
+                let expanded_ty: TypeUse = ex.expand_type_use(move ci.ty)
+                .CallIndirect(CallIndirectArgs { table: move ci.table, ty: move expanded_ty })
+            }
+            other => other,
+        }
+        out.push(move next)
+    }
+    out
+}
+
+/// Phase 2: register explicit `(type ...)` entries and synthesize/deduplicate inline types.
+priv fn expand_types(move fields: Vec<ModuleField>) -> (Vec<ModuleField>, Vec<(Vec<ValType>, Vec<ValType>)>) {
+    let ex: TypeExpander = TypeExpander.new()
+
+    // First pass: record all explicit `(type ...)` definitions (first matching signature wins).
+    for field in fields {
+        if field is .Type(td) {
+            let p: Vec<ValType> = param_valtypes(td.func)
+            let r: Vec<ValType> = td.func.results.clone()
+            let key: Vec<u8> = func_sig_key(p.view_of(), r.view_of())
+            let idx: u32 = ex.sigs.len().to_u32()
+            if !ex.sig_to_idx.contains(key) {
+                ex.sig_to_idx.insert(move key, idx)
+            }
+            ex.sigs.push((move p, move r))
+        }
+    }
+
+    // Second pass: expand all inline TypeUses across imports, functions, and instructions.
+    let out: Vec<ModuleField> = Vec.with_capacity(fields.len())
+    for field in move fields {
+        let next: ModuleField = match field {
+            .Import(imp) => {
+                let next_kind: ImportKind = match imp.kind {
+                    .Func(tu) => .Func(ex.expand_type_use(move tu)),
+                    other => other,
+                }
+                .Import(Import {
+                    module: move imp.module,
+                    name: move imp.name,
+                    id: move imp.id,
+                    id_offset: imp.id_offset,
+                    gensym: imp.gensym,
+                    kind: move next_kind,
+                    offset: imp.offset,
+                })
+            }
+            .Func(f) => {
+                let next_ty: TypeUse = ex.expand_type_use(move f.ty)
+                let next_body: FuncBody = match f.body {
+                    .Defined { locals, body } => .Defined {
+                        locals: move locals,
+                        body: ex.expand_instrs(move body),
+                    },
+                    other => other,
+                }
+                .Func(Func {
+                    id: move f.id,
+                    id_offset: f.id_offset,
+                    gensym: f.gensym,
+                    exports: move f.exports,
+                    ty: move next_ty,
+                    body: move next_body,
+                    offset: f.offset,
+                })
+            }
+            .Global(g) => {
+                let next_kind: GlobalKind = match g.kind {
+                    .Defined(init) => .Defined(ex.expand_instrs(move init)),
+                    other => other,
+                }
+                .Global(Global {
+                    id: move g.id,
+                    id_offset: g.id_offset,
+                    gensym: g.gensym,
+                    exports: move g.exports,
+                    ty: g.ty,
+                    kind: move next_kind,
+                    offset: g.offset,
+                })
+            }
+            .Elem(e) => {
+                let next_mode: ElemMode = match e.mode {
+                    .Active { table, offset } => .Active {
+                        table: move table,
+                        offset: ex.expand_instrs(move offset),
+                    },
+                    other => other,
+                }
+                let next_payload: ElemPayload = match e.payload {
+                    .Exprs { ty, items } => {
+                        let out_items: Vec<Vec<Instr>> = Vec.with_capacity(items.len())
+                        for item in move items {
+                            out_items.push(ex.expand_instrs(move item))
+                        }
+                        .Exprs { ty, items: move out_items }
+                    }
+                    other => other,
+                }
+                .Elem(Elem {
+                    id: move e.id,
+                    id_offset: e.id_offset,
+                    mode: move next_mode,
+                    payload: move next_payload,
+                    offset: e.offset,
+                })
+            }
+            .Data(d) => {
+                let next_mode: DataMode = match d.mode {
+                    .Active { memory, offset } => .Active {
+                        memory: move memory,
+                        offset: ex.expand_instrs(move offset),
+                    },
+                    other => other,
+                }
+                .Data(Data {
+                    id: move d.id,
+                    id_offset: d.id_offset,
+                    mode: move next_mode,
+                    bytes: move d.bytes,
+                    offset: d.offset,
+                })
+            }
+            other => other,
+        }
+        out.push(move next)
+    }
+
+    for sf in move ex.synth {
+        out.push(move sf)
+    }
+
+    (out, ex.sigs)
+}
+
+/// All module-level index spaces for name resolution (Phase 3 & Phase 4).
+priv struct ModuleScope {
+    priv types: Namespace,
+    priv funcs: Namespace,
+    priv tables: Namespace,
+    priv memories: Namespace,
+    priv globals: Namespace,
+    priv elems: Namespace,
+    priv datas: Namespace,
+    priv type_sigs: Vec<(Vec<ValType>, Vec<ValType>)>,
+}
+
+priv fn ModuleScope.resolve_type_use(sc: ModuleScope, move tu: TypeUse) -> (TypeUse, u32) fails { WatError } {
+    let resolved_idx: Index = match tu.index {
+        .Some(idx) => sc.types.resolve(idx, "type")?,
+        .None => fail make_error_at(tu.offset, .InvalidModule, "missing type index after expansion"),
+    }
+    let n: u32 = resolved_idx.as_u32()?
+
+    if tu.inline is .Some(ft) {
+        if n.to_u64() >= sc.type_sigs.len() {
+            fail make_error_at(tu.offset, .TypeMismatch, "type index $n out of bounds")
+        }
+        let target: (Vec<ValType>, Vec<ValType>) = sc.type_sigs[n.to_u64()].clone()
+        let inline_params: Vec<ValType> = param_valtypes(ft)
+        if inline_params != target.0 || ft.results != target.1 {
+            fail make_error_at(tu.offset, .TypeMismatch, "inline signature does not match type index $n")
+        }
+    }
+    (TypeUse { index: .Some(.Num(n)), inline: move tu.inline, offset: tu.offset }, n)
+}
+
+priv fn resolve_label(blocks: [Option<str>], idx: Index) -> Index fails { WatError } {
+    match idx {
+        .Num(n) => .Num(n),
+        .Id { name, offset } => {
+            let depth: u32 = 0u32
+            let i: u64 = blocks.len
+            while i > 0u64 {
+                i -= 1u64
+                if blocks[i] is .Some(lbl) && lbl == name {
+                    return .Num(depth)
+                }
+                depth += 1u32
+            }
+            fail make_error_at(offset, .UnknownIdentifier, "unknown label `$$$name`")
+        }
+        .Gensym(_) => fail make_error_at(0u64, .InvalidModule, "internal error: gensym label"),
+    }
+}
+
+priv fn ModuleScope.resolve_memarg(sc: ModuleScope, move ma: MemArg) -> MemArg fails { WatError } {
+    let mem: Index = sc.memories.resolve(ma.memory, "memory")?
+    MemArg { align_log2: ma.align_log2, offset: ma.offset, memory: move mem }
+}
+
+priv fn ModuleScope.resolve_block_type(sc: ModuleScope, move bt: BlockType) -> BlockType fails { WatError } {
+    if bt.ty.index.is_some() {
+        let (rty, _) = sc.resolve_type_use(move bt.ty)?
+        BlockType { label: move bt.label, label_offset: bt.label_offset, ty: move rty }
+    } else {
+        bt
+    }
+}
+
+priv fn ModuleScope.resolve_instrs(
+    sc: ModuleScope,
+    locals: Namespace,
+    move instrs: Vec<Instr>,
+) -> Vec<Instr> fails { WatError } {
+    let blocks: Vec<Option<str>> = []
+    let out: Vec<Instr> = Vec.with_capacity(instrs.len())
+
+    for ins in move instrs {
+        let next: Instr = match ins {
+            .Block(bt) => {
+                blocks.push(bt.label.clone())
+                .Block(sc.resolve_block_type(move bt)?)
+            }
+            .Loop(bt) => {
+                blocks.push(bt.label.clone())
+                .Loop(sc.resolve_block_type(move bt)?)
+            }
+            .If(bt) => {
+                blocks.push(bt.label.clone())
+                .If(sc.resolve_block_type(move bt)?)
+            }
+            .Else { label, offset } => {
+                if blocks.is_empty() {
+                    fail make_error_at(offset, .LabelMismatch, "unexpected `else` without matching `if`")
+                }
+                if label is .Some(l) {
+                    if blocks[blocks.len() - 1u64] != .Some(l.clone()) {
+                        fail make_error_at(offset, .LabelMismatch, "mismatched label `$$$l` on `else`")
+                    }
+                }
+                .Else { label: move label, offset }
+            }
+            .End { label, offset } => {
+                if blocks.is_empty() {
+                    fail make_error_at(offset, .LabelMismatch, "unexpected `end` without matching block")
+                }
+                let top: Option<str> = try { blocks.pop()? } catch {
+                    NotFound {} => fail make_error_at(offset, .LabelMismatch, "unexpected `end`")
+                }
+                if label is .Some(l) {
+                    if top != .Some(l.clone()) {
+                        fail make_error_at(offset, .LabelMismatch, "mismatched label `$$$l` on `end`")
+                    }
+                }
+                .End { label: move label, offset }
+            }
+            .Br(idx) => .Br(resolve_label(blocks.view_of(), idx)?),
+            .BrIf(idx) => .BrIf(resolve_label(blocks.view_of(), idx)?),
+            .BrTable(bt) => {
+                let targets: Vec<Index> = Vec.with_capacity(bt.targets.len())
+                for t in move bt.targets {
+                    targets.push(resolve_label(blocks.view_of(), t)?)
+                }
+                let def: Index = resolve_label(blocks.view_of(), bt.default_target)?
+                .BrTable(BrTableArgs { targets: move targets, default_target: move def })
+            }
+            .Call(idx) => .Call(sc.funcs.resolve(idx, "func")?),
+            .CallIndirect(ci) => {
+                let tbl: Index = sc.tables.resolve(ci.table, "table")?
+                let (rty, _) = sc.resolve_type_use(move ci.ty)?
+                .CallIndirect(CallIndirectArgs { table: move tbl, ty: move rty })
+            }
+            .LocalGet(idx) => .LocalGet(locals.resolve(idx, "local")?),
+            .LocalSet(idx) => .LocalSet(locals.resolve(idx, "local")?),
+            .LocalTee(idx) => .LocalTee(locals.resolve(idx, "local")?),
+            .GlobalGet(idx) => .GlobalGet(sc.globals.resolve(idx, "global")?),
+            .GlobalSet(idx) => .GlobalSet(sc.globals.resolve(idx, "global")?),
+            .TableGet(idx) => .TableGet(sc.tables.resolve(idx, "table")?),
+            .TableSet(idx) => .TableSet(sc.tables.resolve(idx, "table")?),
+            .TableSize(idx) => .TableSize(sc.tables.resolve(idx, "table")?),
+            .TableGrow(idx) => .TableGrow(sc.tables.resolve(idx, "table")?),
+            .TableFill(idx) => .TableFill(sc.tables.resolve(idx, "table")?),
+            .ElemDrop(idx) => .ElemDrop(sc.elems.resolve(idx, "elem")?),
+            .TableInit(ti) => {
+                let tbl: Index = sc.tables.resolve(ti.table, "table")?
+                let el: Index = sc.elems.resolve(ti.elem, "elem")?
+                .TableInit(TableInitArgs { table: move tbl, elem: move el })
+            }
+            .TableCopy(tc) => {
+                let dst: Index = sc.tables.resolve(tc.dst, "table")?
+                let src: Index = sc.tables.resolve(tc.src, "table")?
+                .TableCopy(TableCopyArgs { dst: move dst, src: move src })
+            }
+            .I32Load(ma) => .I32Load(sc.resolve_memarg(move ma)?),
+            .I64Load(ma) => .I64Load(sc.resolve_memarg(move ma)?),
+            .F32Load(ma) => .F32Load(sc.resolve_memarg(move ma)?),
+            .F64Load(ma) => .F64Load(sc.resolve_memarg(move ma)?),
+            .I32Load8S(ma) => .I32Load8S(sc.resolve_memarg(move ma)?),
+            .I32Load8U(ma) => .I32Load8U(sc.resolve_memarg(move ma)?),
+            .I32Load16S(ma) => .I32Load16S(sc.resolve_memarg(move ma)?),
+            .I32Load16U(ma) => .I32Load16U(sc.resolve_memarg(move ma)?),
+            .I64Load8S(ma) => .I64Load8S(sc.resolve_memarg(move ma)?),
+            .I64Load8U(ma) => .I64Load8U(sc.resolve_memarg(move ma)?),
+            .I64Load16S(ma) => .I64Load16S(sc.resolve_memarg(move ma)?),
+            .I64Load16U(ma) => .I64Load16U(sc.resolve_memarg(move ma)?),
+            .I64Load32S(ma) => .I64Load32S(sc.resolve_memarg(move ma)?),
+            .I64Load32U(ma) => .I64Load32U(sc.resolve_memarg(move ma)?),
+            .I32Store(ma) => .I32Store(sc.resolve_memarg(move ma)?),
+            .I64Store(ma) => .I64Store(sc.resolve_memarg(move ma)?),
+            .F32Store(ma) => .F32Store(sc.resolve_memarg(move ma)?),
+            .F64Store(ma) => .F64Store(sc.resolve_memarg(move ma)?),
+            .I32Store8(ma) => .I32Store8(sc.resolve_memarg(move ma)?),
+            .I32Store16(ma) => .I32Store16(sc.resolve_memarg(move ma)?),
+            .I64Store8(ma) => .I64Store8(sc.resolve_memarg(move ma)?),
+            .I64Store16(ma) => .I64Store16(sc.resolve_memarg(move ma)?),
+            .I64Store32(ma) => .I64Store32(sc.resolve_memarg(move ma)?),
+            .MemorySize(idx) => .MemorySize(sc.memories.resolve(idx, "memory")?),
+            .MemoryGrow(idx) => .MemoryGrow(sc.memories.resolve(idx, "memory")?),
+            .MemoryFill(idx) => .MemoryFill(sc.memories.resolve(idx, "memory")?),
+            .DataDrop(idx) => .DataDrop(sc.datas.resolve(idx, "data")?),
+            .MemoryInit(mi) => {
+                let d: Index = sc.datas.resolve(mi.data, "data")?
+                let m: Index = sc.memories.resolve(mi.memory, "memory")?
+                .MemoryInit(MemoryInitArgs { data: move d, memory: move m })
+            }
+            .MemoryCopy(mc) => {
+                let dst: Index = sc.memories.resolve(mc.dst, "memory")?
+                let src: Index = sc.memories.resolve(mc.src, "memory")?
+                .MemoryCopy(MemoryCopyArgs { dst: move dst, src: move src })
+            }
+            .RefFunc(idx) => .RefFunc(sc.funcs.resolve(idx, "func")?),
+            other => other,
+        }
+        out.push(move next)
+    }
+
+    if !blocks.is_empty() {
+        fail make_error_at(0u64, .LabelMismatch, "unclosed block/loop/if missing `end`")
+    }
+    out
+}
+
+/// Resolve all inline shorthands, type references, module index spaces, locals,
+/// and lexical labels inside `module` in place.
+pub fn resolve_module(mut module: Module) fails { WatError } {
+    let raw_fields: Vec<ModuleField> = match module.kind {
+        .Binary(_) => return,
+        .Text(_) => {
+            let prev: ModuleKind = std.mem.replace(mut module.kind, .Text([]))
+            match prev {
+                .Text(fs) => fs,
+                .Binary(_) => [],
+            }
+        }
+    }
+
+    // Phase 1: de-inline imports, exports, inline memory data, and inline table elems.
+    let deinlined: Vec<ModuleField> = deinline_fields(move raw_fields)?
+
+    // Phase 2: expand & deduplicate inline types.
+    let (fields, type_sigs) = expand_types(move deinlined)
+
+    // Phase 3: register every module-level index space (imports precede definitions).
+    let scope: ModuleScope = ModuleScope {
+        types: Namespace.new(),
+        funcs: Namespace.new(),
+        tables: Namespace.new(),
+        memories: Namespace.new(),
+        globals: Namespace.new(),
+        elems: Namespace.new(),
+        datas: Namespace.new(),
+        type_sigs,
+    }
+
+    let start_count: u64 = 0u64
+    for field in fields {
+        match field {
+            .Type(td) => {
+                let _ = scope.types.register(td.id, td.id_offset, 0u32, "type")?
+            }
+            .Import(imp) => {
+                match imp.kind {
+                    .Func(_) => {
+                        let _ = scope.funcs.register(imp.id, imp.id_offset, imp.gensym, "func")?
+                    }
+                    .Table(_) => {
+                        let _ = scope.tables.register(imp.id, imp.id_offset, imp.gensym, "table")?
+                    }
+                    .Memory(_) => {
+                        let _ = scope.memories.register(imp.id, imp.id_offset, imp.gensym, "memory")?
+                    }
+                    .Global(_) => {
+                        let _ = scope.globals.register(imp.id, imp.id_offset, imp.gensym, "global")?
+                    }
+                }
+            }
+            .Func(f) => {
+                let _ = scope.funcs.register(f.id, f.id_offset, f.gensym, "func")?
+            }
+            .Table(t) => {
+                let _ = scope.tables.register(t.id, t.id_offset, t.gensym, "table")?
+            }
+            .Memory(m) => {
+                let _ = scope.memories.register(m.id, m.id_offset, m.gensym, "memory")?
+            }
+            .Global(g) => {
+                let _ = scope.globals.register(g.id, g.id_offset, g.gensym, "global")?
+            }
+            .Elem(e) => {
+                let _ = scope.elems.register(e.id, e.id_offset, 0u32, "elem")?
+            }
+            .Data(d) => {
+                let _ = scope.datas.register(d.id, d.id_offset, 0u32, "data")?
+            }
+            .Start { offset, .. } => {
+                start_count += 1u64
+                if start_count > 1u64 {
+                    fail make_error_at(offset, .InvalidModule, "multiple `start` sections in module")
+                }
+            }
+            .Export(_) => {}
+        }
+    }
+
+    // Phase 4: resolve every symbolic index and lexical label.
+    let empty_locals: Namespace = Namespace.new()
+    let resolved_fields: Vec<ModuleField> = Vec.with_capacity(fields.len())
+    for field in move fields {
+        let next_field: ModuleField = match field {
+            .Import(imp) => {
+                let next_kind: ImportKind = match imp.kind {
+                    .Func(tu) => {
+                        let (rtu, _) = scope.resolve_type_use(move tu)?
+                        .Func(move rtu)
+                    }
+                    other => other,
+                }
+                .Import(Import {
+                    module: move imp.module,
+                    name: move imp.name,
+                    id: move imp.id,
+                    id_offset: imp.id_offset,
+                    gensym: imp.gensym,
+                    kind: move next_kind,
+                    offset: imp.offset,
+                })
+            }
+            .Func(f) => {
+                let (rty, ty_idx) = scope.resolve_type_use(move f.ty)?
+                let next_body: FuncBody = match f.body {
+                    .Defined { locals, body } => {
+                        let fn_locals: Namespace = Namespace.new()
+                        match rty.inline {
+                            .Some(ft) => {
+                                for p in ft.params {
+                                    let _ = fn_locals.register(p.id, p.id_offset, 0u32, "local")?
+                                }
+                            }
+                            .None => {
+                                if ty_idx.to_u64() < scope.type_sigs.len() {
+                                    let n_params: u64 = scope.type_sigs[ty_idx.to_u64()].0.len()
+                                    for _ in 0..n_params {
+                                        let _ = fn_locals.alloc()
+                                    }
+                                }
+                            }
+                        }
+                        for loc in locals {
+                            let _ = fn_locals.register(loc.id, loc.id_offset, 0u32, "local")?
+                        }
+                        let rbody: Vec<Instr> = scope.resolve_instrs(fn_locals, move body)?
+                        .Defined { locals: move locals, body: move rbody }
+                    }
+                    other => other,
+                }
+                .Func(Func {
+                    id: move f.id,
+                    id_offset: f.id_offset,
+                    gensym: f.gensym,
+                    exports: move f.exports,
+                    ty: move rty,
+                    body: move next_body,
+                    offset: f.offset,
+                })
+            }
+            .Global(g) => {
+                let next_kind: GlobalKind = match g.kind {
+                    .Defined(init) => .Defined(scope.resolve_instrs(empty_locals, move init)?),
+                    other => other,
+                }
+                .Global(Global {
+                    id: move g.id,
+                    id_offset: g.id_offset,
+                    gensym: g.gensym,
+                    exports: move g.exports,
+                    ty: g.ty,
+                    kind: move next_kind,
+                    offset: g.offset,
+                })
+            }
+            .Export(exp) => {
+                let ridx: Index = match exp.kind {
+                    .Func => scope.funcs.resolve(exp.index, "func")?,
+                    .Table => scope.tables.resolve(exp.index, "table")?,
+                    .Memory => scope.memories.resolve(exp.index, "memory")?,
+                    .Global => scope.globals.resolve(exp.index, "global")?,
+                }
+                .Export(Export {
+                    name: move exp.name,
+                    kind: exp.kind,
+                    index: move ridx,
+                    offset: exp.offset,
+                })
+            }
+            .Start { index, offset } => {
+                let ridx: Index = scope.funcs.resolve(index, "func")?
+                .Start { index: move ridx, offset }
+            }
+            .Elem(e) => {
+                let next_mode: ElemMode = match e.mode {
+                    .Active { table, offset } => {
+                        let rtbl: Option<Index> = match table {
+                            .Some(tidx) => .Some(scope.tables.resolve(tidx, "table")?),
+                            .None => .None,
+                        }
+                        let roff: Vec<Instr> = scope.resolve_instrs(empty_locals, move offset)?
+                        .Active { table: move rtbl, offset: move roff }
+                    }
+                    other => other,
+                }
+                let next_payload: ElemPayload = match e.payload {
+                    .FuncIndices(idxs) => {
+                        let ridxs: Vec<Index> = Vec.with_capacity(idxs.len())
+                        for idx in move idxs {
+                            ridxs.push(scope.funcs.resolve(idx, "func")?)
+                        }
+                        .FuncIndices(move ridxs)
+                    }
+                    .Exprs { ty, items } => {
+                        let ritems: Vec<Vec<Instr>> = Vec.with_capacity(items.len())
+                        for item in move items {
+                            ritems.push(scope.resolve_instrs(empty_locals, move item)?)
+                        }
+                        .Exprs { ty, items: move ritems }
+                    }
+                }
+                .Elem(Elem {
+                    id: move e.id,
+                    id_offset: e.id_offset,
+                    mode: move next_mode,
+                    payload: move next_payload,
+                    offset: e.offset,
+                })
+            }
+            .Data(d) => {
+                let next_mode: DataMode = match d.mode {
+                    .Active { memory, offset } => {
+                        let rmem: Index = scope.memories.resolve(memory, "memory")?
+                        let roff: Vec<Instr> = scope.resolve_instrs(empty_locals, move offset)?
+                        .Active { memory: move rmem, offset: move roff }
+                    }
+                    other => other,
+                }
+                .Data(Data {
+                    id: move d.id,
+                    id_offset: d.id_offset,
+                    mode: move next_mode,
+                    bytes: move d.bytes,
+                    offset: d.offset,
+                })
+            }
+            other => other,
+        }
+        resolved_fields.push(move next_field)
+    }
+
+    module.kind = .Text(move resolved_fields)
+}

@@ -1,0 +1,134 @@
+/// Property-based, zero-allocation budget, and byte-fuzzing tests using `std.Tape`
+/// guaranteeing 0 traps on arbitrary inputs, folded-vs-flat equivalence, and transparent `.wasm` passthrough.
+namespace wat
+
+priv fn append_both_exprs(mut t: std.Tape, mut folded: str, mut flat: str, depth: u64) {
+    if depth == 0u64 || t.pick(3u64) == 0u64 {
+        let v: i32 = t.pick(2000u64).to_i32() - 1000i32
+        folded.push("(i32.const $v)")
+        flat.push("i32.const $v ")
+        return
+    }
+    let op: str = match t.pick(4u64) {
+        0u64 => "i32.add",
+        1u64 => "i32.sub",
+        2u64 => "i32.mul",
+        _ => "i32.xor",
+    }
+    folded.push("($op ")
+    append_both_exprs(mut t, mut folded, mut flat, depth - 1u64)
+    folded.push(" ")
+    append_both_exprs(mut t, mut folded, mut flat, depth - 1u64)
+    folded.push(")")
+    flat.push("$op ")
+}
+
+priv fn check_zero_alloc_hot_helpers(wasm_magic: [u8], wat_src: [u8]) -> bool {
+    let ok1: bool = detect(wasm_magic) == .WasmBinary
+    let ok2: bool = is_idchar(36u8) && !is_idchar(40u8) && is_idchar(126u8)
+    let ok3: bool = lookup_numeric_op("i32.add") == .Some(.I32Add)
+        && lookup_numeric_op("i64.trunc_sat_f64_u") == .Some(.I64TruncSatF64U)
+        && lookup_numeric_op("unknown.op") == .None
+    let lc: (u64, u64) = line_col_at(wat_src, 10u64)
+    ok1 && ok2 && ok3 && lc.0 == 2u64 && lc.1 == 3u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_budget_check(wasm_magic: [u8], wat_src: [u8]) -> bool {
+    check_zero_alloc_hot_helpers(wasm_magic, wat_src)
+}
+
+test "hot-path helpers (detect binary, is_idchar, lookup_numeric_op, line_col_at) perform 0 heap allocs" {
+    let wasm_magic: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    let sample: str = "(module\n  (func))"
+    assert run_zero_alloc_budget_check(wasm_magic.view_of(), sample)
+}
+
+test "property: arbitrary raw bytes never trap in parse_bytes or detect" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        buf.push(t.pick(256u64).to_u8())
+    }
+    let d: Detect = detect(buf.view_of())
+    let res: Result<Vec<u8>, WatError> = try parse_bytes(buf.view_of())
+    let is_magic: bool = buf.len() >= 4u64
+        && buf[0u64] == 0x00u8
+        && buf[1u64] == 0x61u8
+        && buf[2u64] == 0x73u8
+        && buf[3u64] == 0x6Du8
+    let invariant_ok: bool = match res {
+        .Ok(wasm) => {
+            if is_magic {
+                d == .WasmBinary && wasm == buf
+            } else {
+                wasm.len() >= 8u64
+                    && wasm[0u64] == 0x00u8
+                    && wasm[1u64] == 0x61u8
+                    && wasm[2u64] == 0x73u8
+                    && wasm[3u64] == 0x6Du8
+            }
+        }
+        .Err(e) => !is_magic && e.line >= 1u64 && e.col >= 1u64 && e.byte_offset <= len && !e.message.is_empty(),
+    }
+    assert invariant_ok
+}
+
+test "property: adversarial WAT token soup never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let fragments: [str; 24] = [
+        "(", ")", "(;", ";)", ";;x\n", "module", "func", "param", "result", "local",
+        "type", "import", "export", "memory", "table", "global", "elem", "data",
+        "block", "loop", "if", "then", "else", "end",
+    ]
+    let atoms: [str; 16] = [
+        r#"$a"#, r#"$b"#, "i32", "i64", "f32", "f64", "i32.const", "f32.const",
+        "0x1.8p+2", "nan:0x1", "-inf", "42", r#""hi\00""#, "offset=4", "align=4", "br",
+    ]
+    let count: u64 = t.pick(36u64)
+    let src: str = ""
+    for _ in 0..count {
+        if t.pick(2u64) == 0u64 {
+            src.push(fragments[t.pick(24u64)])
+        } else {
+            src.push(atoms[t.pick(16u64)])
+        }
+        if t.pick(3u64) != 0u64 {
+            src.push(" ")
+        }
+    }
+    let res: Result<Vec<u8>, WatError> = try parse_str(src)
+    let invariant_ok: bool = match res {
+        .Ok(wasm) => wasm.len() >= 8u64
+            && wasm[0u64] == 0x00u8
+            && wasm[1u64] == 0x61u8
+            && wasm[2u64] == 0x73u8
+            && wasm[3u64] == 0x6Du8,
+        .Err(e) => e.line >= 1u64 && e.col >= 1u64 && !e.message.is_empty(),
+    }
+    assert invariant_ok
+}
+
+test "property: folded S-expression trees compile identically to post-order flat instructions" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let folded: str = "(module (func (result i32) "
+    let flat: str = "(module (func (result i32) "
+    append_both_exprs(mut t, mut folded, mut flat, 4u64)
+    folded.push("))")
+    flat.push("))")
+    let b1: Vec<u8> = parse_str(folded)?
+    let b2: Vec<u8> = parse_str(flat)?
+    assert b1 == b2
+}
+
+test "property: binary passthrough preserves arbitrary payloads after \\0asm" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let payload: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8]
+    let extra: u64 = t.pick(64u64)
+    for _ in 0..extra {
+        payload.push(t.pick(256u64).to_u8())
+    }
+    assert detect(payload.view_of()) == .WasmBinary
+    assert parse_bytes(payload.view_of())? == payload
+}

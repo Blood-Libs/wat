@@ -1,0 +1,1143 @@
+/// Full WebAssembly Text Format (`.wat`) lexer over `[u8]` plus literal decoders
+/// for strings, identifiers, integers (dec/hex with `_`), and IEEE-754 floats
+/// (decimal, hexfloat `0x1.8p+2`, `inf`, `nan`, `nan:canonical`, `nan:arithmetic`, `nan:0x...`).
+namespace wat
+
+/// Default maximum S-expression and block-comment nesting depth.
+pub const DEFAULT_MAX_DEPTH: u64 = 128u64
+
+/// Classification of a meaningful WAT lexical token.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    LParen,
+    RParen,
+    Id,
+    Keyword,
+    String,
+    Integer,
+    Float,
+    Reserved,
+    Eof,
+}
+
+/// Compact byte-offset span and kind of one WAT token.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Official WebAssembly `idchar` lookup table (1 = idchar, 0 = not idchar).
+/// Spec: `0-9 A-Z a-z ! # $ % & ' * + - . / : < = > ? @ \ ^ _ ` | ~`
+priv const IDCHAR_LUT: [u8; 256] = [
+    // 0x00..0x0F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x10..0x1F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x20..0x2F: ' ' ! " # $ % & ' ( ) * + , - . /
+    0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1,
+    // 0x30..0x3F: 0..9 : ; < = > ?
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1,
+    // 0x40..0x4F: @ A..O
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    // 0x50..0x5F: P..Z [ \ ] ^ _
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1,
+    // 0x60..0x6F: ` a..o
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    // 0x70..0x7F: p..z { | } ~ DEL
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0,
+    // 0x80..0xFF: non-ASCII bytes are never idchars
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// Return `true` if `b` is a valid WebAssembly `idchar`.
+@inline
+pub fn is_idchar(b: u8) -> bool {
+    IDCHAR_LUT[b.to_u64()] != 0u8
+}
+
+/// Return `true` if `b` is one of the four WAT whitespace bytes (`' '`, `'\t'`, `'\n'`, `'\r'`).
+@inline
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Return `0..=15` for ASCII hex digits, or `255` otherwise.
+@inline
+priv fn hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 65u8 + 10u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 97u8 + 10u8
+    } else {
+        255u8
+    }
+}
+
+/// Return `true` if `b` is an ASCII decimal digit `'0'..='9'`.
+@inline
+priv fn is_dec_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Return `true` if `b` is an ASCII hexadecimal digit.
+@inline
+priv fn is_hex_digit(b: u8) -> bool {
+    hex_val(b) != 255u8
+}
+
+/// Check whether `src[i..end]` starts with a Trojan-Source bidi control character.
+@inline
+priv fn is_confusing_utf8_at(src: [u8], i: u64, end: u64) -> bool {
+    if i + 2u64 >= end || src[i] != 0xE2u8 {
+        return false
+    }
+    let b1: u8 = src[i + 1u64]
+    let b2: u8 = src[i + 2u64]
+    if b1 == 0x80u8 {
+        b2 >= 0xAAu8 && b2 <= 0xAEu8
+    } else if b1 == 0x81u8 {
+        (b2 >= 0xA6u8 && b2 <= 0xA9u8) || b2 == 0xACu8
+    } else {
+        false
+    }
+}
+
+/// Scan a comment range for confusing Unicode bidi control characters.
+priv fn check_confusing_range(src: [u8], start: u64, end: u64) fails { WatError } {
+    let i: u64 = start
+    while i < end {
+        if src[i] == 0xE2u8 && is_confusing_utf8_at(src, i, end) {
+            fail make_error(src, i, .ConfusingUnicode, "confusing unicode bidi control character")
+        }
+        i += 1u64
+    }
+}
+
+/// Compare byte slice `src[start..end]` against ASCII string literal `lit`.
+priv fn slice_eq(src: [u8], start: u64, end: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if end - start != lb.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < lb.len {
+        if src[start + i] != lb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Return `true` if `src[start..end]` begins with ASCII prefix `pfx`.
+priv fn slice_starts_with(src: [u8], start: u64, end: u64, pfx: str) -> bool {
+    let pb: [u8] = pfx
+    if end - start < pb.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pb.len {
+        if src[start + i] != pb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Scan a WAT string literal starting at `open_quote` (where `src[open_quote] == '"'`),
+/// returning the byte offset immediately after the closing `"`.
+priv fn scan_string(src: [u8], open_quote: u64) -> u64 fails { WatError } {
+    let n: u64 = src.len
+    let i: u64 = open_quote + 1u64
+    while i < n {
+        let b: u8 = src[i]
+        if b == 34u8 {
+            return i + 1u64
+        }
+        if b == 92u8 {
+            // Backslash escape
+            i += 1u64
+            if i >= n {
+                fail make_error(src, open_quote, .UnterminatedString, "unterminated string escape")
+            }
+            let e: u8 = src[i]
+            if e == 116u8 || e == 110u8 || e == 114u8 || e == 34u8 || e == 39u8 || e == 92u8 {
+                // \t \n \r \" \' \\
+                i += 1u64
+            } else if e == 117u8 {
+                // \u{hexnum}
+                let esc_pos: u64 = i - 1u64
+                i += 1u64
+                if i >= n || src[i] != 123u8 {
+                    fail make_error(src, esc_pos, .InvalidUnicodeEscape, "expected `{` after `\\u`")
+                }
+                i += 1u64
+                let (code, next_i) = scan_unicode_hex(src, i, esc_pos)?
+                if next_i >= n || src[next_i] != 125u8 {
+                    fail make_error(src, next_i, .InvalidUnicodeEscape, "expected `}` in `\\u{...}` escape")
+                }
+                if code > 0x10FFFFu32 || (code >= 0xD800u32 && code <= 0xDFFFu32) {
+                    fail make_error(src, esc_pos, .InvalidUnicodeEscape, "invalid unicode scalar value in `\\u{...}`")
+                }
+                i = next_i + 1u64
+            } else if is_hex_digit(e) {
+                // \xx raw byte escape
+                i += 1u64
+                if i >= n || !is_hex_digit(src[i]) {
+                    fail make_error(src, i - 2u64, .InvalidStringEscape, "expected two hex digits in byte escape")
+                }
+                i += 1u64
+            } else {
+                fail make_error(src, i - 1u64, .InvalidStringEscape, "invalid string escape sequence")
+            }
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            fail make_error(src, i, .InvalidStringChar, "unescaped control character in string literal")
+        } else if b == 0xE2u8 && is_confusing_utf8_at(src, i, n) {
+            fail make_error(src, i, .ConfusingUnicode, "confusing unicode bidi control character in string")
+        } else {
+            i += 1u64
+        }
+    }
+    fail make_error(src, open_quote, .UnterminatedString, "unterminated string literal")
+}
+
+/// Scan hex digits (with optional single `_` separators) inside `\u{...}`.
+priv fn scan_unicode_hex(src: [u8], start: u64, err_pos: u64) -> (u32, u64) fails { WatError } {
+    let n: u64 = src.len
+    if start >= n || !is_hex_digit(src[start]) {
+        fail make_error(src, err_pos, .InvalidUnicodeEscape, "expected hex digit in `\\u{...}`")
+    }
+    let val: u64 = 0u64
+    let i: u64 = start
+    let last_us: bool = false
+    while i < n {
+        let b: u8 = src[i]
+        if b == 95u8 {
+            if last_us {
+                fail make_error(src, i, .InvalidUnicodeEscape, "double underscore in `\\u{...}`")
+            }
+            last_us = true
+            i += 1u64
+        } else {
+            let d: u8 = hex_val(b)
+            if d == 255u8 {
+                break
+            }
+            last_us = false
+            val = val * 16u64 + d.to_u64()
+            if val > 0x10FFFFu64 {
+                fail make_error(src, err_pos, .InvalidUnicodeEscape, "unicode escape exceeds U+10FFFF")
+            }
+            i += 1u64
+        }
+    }
+    if last_us {
+        fail make_error(src, i - 1u64, .InvalidUnicodeEscape, "trailing underscore in `\\u{...}`")
+    }
+    (val.to_u32(), i)
+}
+
+/// Advance past a run of decimal or hex digits separated by at most single underscores.
+/// Returns `.Some(next_offset)` if at least one digit was consumed and no trailing/double `_`.
+priv fn skip_digit_run(src: [u8], pos: u64, end: u64, hex: bool) -> Option<u64> {
+    if pos >= end {
+        return .None
+    }
+    let ok0: bool = if hex { is_hex_digit(src[pos]) } else { is_dec_digit(src[pos]) }
+    if !ok0 {
+        return .None
+    }
+    let i: u64 = pos + 1u64
+    let last_us: bool = false
+    while i < end {
+        let b: u8 = src[i]
+        if b == 95u8 {
+            if last_us {
+                return .None
+            }
+            last_us = true
+            i += 1u64
+        } else {
+            let ok: bool = if hex { is_hex_digit(b) } else { is_dec_digit(b) }
+            if !ok {
+                break
+            }
+            last_us = false
+            i += 1u64
+        }
+    }
+    if last_us {
+        .None
+    } else {
+        .Some(i)
+    }
+}
+
+/// Classify a pure-`idchar` slice `src[start..end]` as numeric or not.
+/// Returns `0` = not a number, `1` = Integer, `2` = Float.
+priv fn classify_number(src: [u8], start: u64, end: u64) -> u8 {
+    if start >= end {
+        return 0u8
+    }
+    let i: u64 = start
+    if src[i] == 43u8 || src[i] == 45u8 {
+        i += 1u64
+    }
+    if i >= end {
+        return 0u8
+    }
+    if slice_eq(src, i, end, "inf")
+        || slice_eq(src, i, end, "nan")
+        || slice_eq(src, i, end, "nan:canonical")
+        || slice_eq(src, i, end, "nan:arithmetic")
+    {
+        return 2u8
+    }
+    if slice_starts_with(src, i, end, "nan:0x") {
+        let p: u64 = i + 6u64
+        if skip_digit_run(src, p, end, true) is .Some(after) && after == end {
+            return 2u8
+        }
+        return 0u8
+    }
+    let hex: bool = false
+    if slice_starts_with(src, i, end, "0x") {
+        hex = true
+        i += 2u64
+    }
+    let .Some(after_int) = skip_digit_run(src, i, end, hex) else {
+        return 0u8
+    }
+    if after_int == end {
+        return 1u8
+    }
+    let cur: u64 = after_int
+    if cur < end && src[cur] == 46u8 {
+        // '.'
+        cur += 1u64
+        if cur < end {
+            let next_ok: bool = if hex { is_hex_digit(src[cur]) } else { is_dec_digit(src[cur]) }
+            if next_ok {
+                let .Some(after_frac) = skip_digit_run(src, cur, end, hex) else {
+                    return 0u8
+                }
+                cur = after_frac
+            }
+        }
+    }
+    if cur < end {
+        let b: u8 = src[cur]
+        let is_exp: bool = if hex { b == 112u8 || b == 80u8 } else { b == 101u8 || b == 69u8 }
+        if !is_exp {
+            return 0u8
+        }
+        cur += 1u64
+        if cur < end && (src[cur] == 43u8 || src[cur] == 45u8) {
+            cur += 1u64
+        }
+        let .Some(after_exp) = skip_digit_run(src, cur, end, false) else {
+            return 0u8
+        }
+        cur = after_exp
+    }
+    if cur == end { 2u8 } else { 0u8 }
+}
+
+/// Tokenize an entire valid UTF-8 WAT source byte slice into a flat `Vec<Token>`.
+/// Skips whitespace and comments (validating nested block comments and Trojan-Source bidi chars).
+/// Always terminates with a single `TokenKind.Eof` token.
+pub fn lex_tokens(src: [u8], max_depth: u64) -> Vec<Token> fails { WatError } {
+    let n: u64 = src.len
+    let tokens: Vec<Token> = Vec.with_capacity((n / 4u64) + 8u64)
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let b: u8 = src[pos]
+        if is_ws(b) {
+            pos += 1u64
+            while pos < n && is_ws(src[pos]) {
+                pos += 1u64
+            }
+        } else if b == 40u8 {
+            // '(' or '(;' block comment
+            if pos + 1u64 < n && src[pos + 1u64] == 59u8 {
+                let comment_start: u64 = pos
+                pos += 2u64
+                let depth: u64 = 1u64
+                while pos < n && depth > 0u64 {
+                    if src[pos] == 40u8 && pos + 1u64 < n && src[pos + 1u64] == 59u8 {
+                        depth += 1u64
+                        if depth > max_depth {
+                            fail make_error(src, pos, .MaxDepthExceeded, "block comment nesting exceeds max depth")
+                        }
+                        pos += 2u64
+                    } else if src[pos] == 59u8 && pos + 1u64 < n && src[pos + 1u64] == 41u8 {
+                        depth -= 1u64
+                        pos += 2u64
+                    } else {
+                        pos += 1u64
+                    }
+                }
+                if depth != 0u64 {
+                    fail make_error(src, comment_start, .UnterminatedBlockComment, "unterminated block comment")
+                }
+                check_confusing_range(src, comment_start, pos)?
+            } else {
+                tokens.push(Token { kind: .LParen, start: pos, end: pos + 1u64 })
+                pos += 1u64
+            }
+        } else if b == 41u8 {
+            tokens.push(Token { kind: .RParen, start: pos, end: pos + 1u64 })
+            pos += 1u64
+        } else if b == 59u8 {
+            // ';;' line comment or single ';' reserved
+            if pos + 1u64 < n && src[pos + 1u64] == 59u8 {
+                let comment_start: u64 = pos
+                pos += 2u64
+                while pos < n && src[pos] != 10u8 && src[pos] != 13u8 {
+                    pos += 1u64
+                }
+                check_confusing_range(src, comment_start, pos)?
+            } else {
+                tokens.push(Token { kind: .Reserved, start: pos, end: pos + 1u64 })
+                pos += 1u64
+            }
+        } else if is_idchar(b) || b == 34u8 {
+            let tok_start: u64 = pos
+            let idchars: u64 = 0u64
+            let strings: u64 = 0u64
+            while pos < n {
+                let cb: u8 = src[pos]
+                if is_idchar(cb) {
+                    idchars += 1u64
+                    pos += 1u64
+                } else if cb == 34u8 {
+                    strings += 1u64
+                    pos = scan_string(src, pos)?
+                } else {
+                    break
+                }
+            }
+            let tok_end: u64 = pos
+            if idchars == 0u64 && strings == 1u64 {
+                tokens.push(Token { kind: .String, start: tok_start, end: tok_end })
+            } else if strings == 0u64 {
+                let num_cls: u8 = classify_number(src, tok_start, tok_end)
+                if num_cls == 1u8 {
+                    tokens.push(Token { kind: .Integer, start: tok_start, end: tok_end })
+                } else if num_cls == 2u8 {
+                    tokens.push(Token { kind: .Float, start: tok_start, end: tok_end })
+                } else if src[tok_start] == 36u8 {
+                    if tok_end - tok_start == 1u64 {
+                        fail make_error(src, tok_start, .EmptyId, "empty identifier `$$`")
+                    }
+                    tokens.push(Token { kind: .Id, start: tok_start, end: tok_end })
+                } else if src[tok_start] >= 97u8 && src[tok_start] <= 122u8 {
+                    tokens.push(Token { kind: .Keyword, start: tok_start, end: tok_end })
+                } else {
+                    tokens.push(Token { kind: .Reserved, start: tok_start, end: tok_end })
+                }
+            } else if idchars == 1u64 && strings == 1u64 && src[tok_start] == 36u8 {
+                // Quoted identifier $"..."
+                tokens.push(Token { kind: .Id, start: tok_start, end: tok_end })
+            } else {
+                tokens.push(Token { kind: .Reserved, start: tok_start, end: tok_end })
+            }
+        } else if b == 44u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 {
+            tokens.push(Token { kind: .Reserved, start: pos, end: pos + 1u64 })
+            pos += 1u64
+        } else {
+            fail make_error(src, pos, .UnexpectedToken, "unexpected character in WAT input")
+        }
+    }
+
+    tokens.push(Token { kind: .Eof, start: n, end: n })
+    tokens
+}
+
+/// Push the UTF-8 encoding of Unicode scalar `cp` into `out`.
+priv fn push_utf8_scalar(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Decode the raw bytes of a WAT string literal spanning `src[open_quote..close_after]`.
+priv fn decode_string_range(src: [u8], open_quote: u64, close_after: u64) -> Vec<u8> fails { WatError } {
+    let end: u64 = close_after - 1u64
+    let out: Vec<u8> = Vec.with_capacity(end - open_quote)
+    let i: u64 = open_quote + 1u64
+    while i < end {
+        let b: u8 = src[i]
+        if b != 92u8 {
+            out.push(b)
+            i += 1u64
+        } else {
+            i += 1u64
+            let e: u8 = src[i]
+            if e == 116u8 {
+                out.push(9u8)
+                i += 1u64
+            } else if e == 110u8 {
+                out.push(10u8)
+                i += 1u64
+            } else if e == 114u8 {
+                out.push(13u8)
+                i += 1u64
+            } else if e == 34u8 {
+                out.push(34u8)
+                i += 1u64
+            } else if e == 39u8 {
+                out.push(39u8)
+                i += 1u64
+            } else if e == 92u8 {
+                out.push(92u8)
+                i += 1u64
+            } else if e == 117u8 {
+                let esc_pos: u64 = i - 1u64
+                let (cp, next_i) = scan_unicode_hex(src, i + 2u64, esc_pos)?
+                push_utf8_scalar(mut out, cp)
+                i = next_i + 1u64
+            } else {
+                let hi: u8 = hex_val(e)
+                let lo: u8 = hex_val(src[i + 1u64])
+                out.push((hi << 4u8) | lo)
+                i += 2u64
+            }
+        }
+    }
+    out
+}
+
+/// Decode a `TokenKind.String` token into raw bytes (may contain arbitrary non-UTF-8 bytes via `\xx`).
+pub fn decode_string_bytes(src: [u8], tok: Token) -> Vec<u8> fails { WatError } {
+    if tok.kind != .String || tok.end < tok.start + 2u64 {
+        fail make_error(src, tok.start, .UnexpectedToken, "expected string literal")
+    }
+    decode_string_range(src, tok.start, tok.end)?
+}
+
+/// Decode a `TokenKind.String` token and validate that its bytes are valid UTF-8.
+pub fn decode_utf8_string(src: [u8], tok: Token) -> str fails { WatError } {
+    let bytes: Vec<u8> = decode_string_bytes(src, tok)?
+    try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => fail make_error(src, tok.start, .InvalidUtf8, "string literal is not valid UTF-8")
+    }
+}
+
+/// Decode a `TokenKind.Id` token into its identifier name without the leading `$`.
+pub fn decode_id(src: [u8], tok: Token) -> str fails { WatError } {
+    if tok.kind != .Id || tok.end < tok.start + 2u64 {
+        fail make_error(src, tok.start, .UnexpectedToken, "expected identifier")
+    }
+    if src[tok.start + 1u64] == 34u8 {
+        let bytes: Vec<u8> = decode_string_range(src, tok.start + 1u64, tok.end)?
+        if bytes.is_empty() {
+            fail make_error(src, tok.start, .EmptyId, "empty quoted identifier")
+        }
+        try { std.text.from_utf8(bytes)? } catch {
+            std.Malformed { .. } => fail make_error(src, tok.start, .InvalidUtf8, "quoted identifier is not valid UTF-8")
+        }
+    } else {
+        let raw: [u8] = src[tok.start + 1u64..tok.end]
+        try { std.text.from_utf8_slice(raw)? } catch {
+            std.Malformed { .. } => fail make_error(src, tok.start, .InvalidUtf8, "identifier is not valid UTF-8")
+        }
+    }
+}
+
+/// Parse an unsigned integer magnitude in base 10 or 16 from `src[start..end]` (skipping `_`).
+priv fn parse_unsigned_mag(src: [u8], start: u64, end: u64, hex: bool, err_off: u64) -> u64 fails { WatError } {
+    let base: u64 = if hex { 16u64 } else { 10u64 }
+    let acc: u64 = 0u64
+    let seen: bool = false
+    let i: u64 = start
+    while i < end {
+        let b: u8 = src[i]
+        if b == 95u8 {
+            i += 1u64
+        } else {
+            let d: u8 = hex_val(b)
+            if d == 255u8 || d.to_u64() >= base {
+                fail make_error(src, err_off, .InvalidNumber, "invalid digit in integer literal")
+            }
+            seen = true
+            let mul_res: u64 = try { acc.checked_mul(base)? } catch {
+                std.Overflow {} => fail make_error(src, err_off, .NumberOutOfRange, "integer literal out of range")
+            }
+            acc = try { mul_res.checked_add(d.to_u64())? } catch {
+                std.Overflow {} => fail make_error(src, err_off, .NumberOutOfRange, "integer literal out of range")
+            }
+            i += 1u64
+        }
+    }
+    if !seen {
+        fail make_error(src, err_off, .InvalidNumber, "empty integer literal")
+    }
+    acc
+}
+
+/// Parse an unsigned `u64` WAT integer (no `+`/`-` sign allowed per WAT `uN` grammar).
+pub fn parse_u64_range(src: [u8], start: u64, end: u64) -> u64 fails { WatError } {
+    if start >= end {
+        fail make_error(src, start, .InvalidNumber, "expected unsigned integer")
+    }
+    if src[start] == 43u8 || src[start] == 45u8 {
+        fail make_error(src, start, .InvalidNumber, "sign not allowed on unsigned integer")
+    }
+    let hex: bool = slice_starts_with(src, start, end, "0x")
+    let num_start: u64 = if hex { start + 2u64 } else { start }
+    let .Some(after) = skip_digit_run(src, num_start, end, hex) else {
+        fail make_error(src, start, .InvalidNumber, "malformed unsigned integer literal")
+    }
+    if after != end {
+        fail make_error(src, start, .InvalidNumber, "trailing characters in unsigned integer")
+    }
+    parse_unsigned_mag(src, num_start, end, hex, start)?
+}
+
+/// Parse an unsigned `u64` from an `Integer` token.
+pub fn parse_u64_tok(src: [u8], tok: Token) -> u64 fails { WatError } {
+    if tok.kind != .Integer {
+        fail make_error(src, tok.start, .UnexpectedToken, "expected unsigned integer")
+    }
+    parse_u64_range(src, tok.start, tok.end)?
+}
+
+/// Parse an unsigned `u32` from an `Integer` token.
+pub fn parse_u32_tok(src: [u8], tok: Token) -> u32 fails { WatError } {
+    let v: u64 = parse_u64_tok(src, tok)?
+    if v > 0xFFFF_FFFFu64 {
+        fail make_error(src, tok.start, .NumberOutOfRange, "u32 literal out of range")
+    }
+    v.to_u32()
+}
+
+/// Parse a WAT `i32` constant (accepts signed `-2^31..=2^31-1` or unsigned `0..=2^32-1`).
+pub fn parse_i32_tok(src: [u8], tok: Token) -> i32 fails { WatError } {
+    if tok.kind != .Integer {
+        fail make_error(src, tok.start, .UnexpectedToken, "expected i32 integer literal")
+    }
+    let i: u64 = tok.start
+    let sign: u8 = 0u8
+    if src[i] == 43u8 {
+        sign = 1u8
+        i += 1u64
+    } else if src[i] == 45u8 {
+        sign = 2u8
+        i += 1u64
+    }
+    let hex: bool = slice_starts_with(src, i, tok.end, "0x")
+    if hex {
+        i += 2u64
+    }
+    let mag: u64 = parse_unsigned_mag(src, i, tok.end, hex, tok.start)?
+    if sign == 2u8 {
+        if mag > 0x8000_0000u64 {
+            fail make_error(src, tok.start, .NumberOutOfRange, "i32 constant out of range")
+        }
+        0i32.wrapping_sub(mag.to_u32().to_i32())
+    } else if sign == 1u8 {
+        if mag > 0x7FFF_FFFFu64 {
+            fail make_error(src, tok.start, .NumberOutOfRange, "i32 constant out of range")
+        }
+        mag.to_i32()
+    } else {
+        if mag > 0xFFFF_FFFFu64 {
+            fail make_error(src, tok.start, .NumberOutOfRange, "i32 constant out of range")
+        }
+        mag.to_u32().to_i32()
+    }
+}
+
+/// Parse a WAT `i64` constant (accepts signed `-2^63..=2^63-1` or unsigned `0..=2^64-1`).
+pub fn parse_i64_tok(src: [u8], tok: Token) -> i64 fails { WatError } {
+    if tok.kind != .Integer {
+        fail make_error(src, tok.start, .UnexpectedToken, "expected i64 integer literal")
+    }
+    let i: u64 = tok.start
+    let sign: u8 = 0u8
+    if src[i] == 43u8 {
+        sign = 1u8
+        i += 1u64
+    } else if src[i] == 45u8 {
+        sign = 2u8
+        i += 1u64
+    }
+    let hex: bool = slice_starts_with(src, i, tok.end, "0x")
+    if hex {
+        i += 2u64
+    }
+    let mag: u64 = parse_unsigned_mag(src, i, tok.end, hex, tok.start)?
+    if sign == 2u8 {
+        if mag > 0x8000_0000_0000_0000u64 {
+            fail make_error(src, tok.start, .NumberOutOfRange, "i64 constant out of range")
+        }
+        0i64.wrapping_sub(mag.to_i64())
+    } else if sign == 1u8 {
+        if mag > 0x7FFF_FFFF_FFFF_FFFFu64 {
+            fail make_error(src, tok.start, .NumberOutOfRange, "i64 constant out of range")
+        }
+        mag.to_i64()
+    } else {
+        mag.to_i64()
+    }
+}
+
+/// Parse a signed decimal exponent string (skipping `_`), clamping extreme values to +/-1_000_000
+/// so huge hexfloat exponents cleanly overflow/underflow without integer wraparound.
+priv fn parse_clamped_exp(src: [u8], start: u64, end: u64) -> i64 {
+    let i: u64 = start
+    let neg: bool = false
+    if i < end && src[i] == 45u8 {
+        neg = true
+        i += 1u64
+    } else if i < end && src[i] == 43u8 {
+        i += 1u64
+    }
+    let acc: i64 = 0i64
+    while i < end {
+        let b: u8 = src[i]
+        if b != 95u8 {
+            if acc < 1_000_000i64 {
+                acc = acc * 10i64 + (b - 48u8).to_i64()
+            }
+        }
+        i += 1u64
+    }
+    if neg { -acc } else { acc }
+}
+
+/// Exact IEEE-754 hexfloat parser for `f32` (`width=32, exp_bits=8, bias=127, signif_bits=23`).
+/// Mirrors `wast`'s bit-exact hexfloat conversion with ties-to-even rounding and overflow rejection.
+priv fn parse_hexfloat_f32(src: [u8], start: u64, end: u64, negative: bool, err_off: u64) -> u32 fails { WatError } {
+    let msb: u32 = 0x8000_0000u32
+    let signif_mask: u32 = 0x007F_FFFFu32
+    let exp_mask: u32 = 0x7F80_0000u32
+    let exp_offset: i64 = 23i64
+    let bias: i64 = 127i64
+
+    // Locate optional '.' and optional 'p'/'P'
+    let dot_pos: u64 = end
+    let exp_pos: u64 = end
+    let k: u64 = start
+    while k < end {
+        let b: u8 = src[k]
+        if b == 46u8 && dot_pos == end {
+            dot_pos = k
+        } else if b == 112u8 || b == 80u8 {
+            exp_pos = k
+            break
+        }
+        k += 1u64
+    }
+
+    let int_end: u64 = if dot_pos < exp_pos { dot_pos } else { exp_pos }
+    let frac_start: u64 = if dot_pos < exp_pos { dot_pos + 1u64 } else { exp_pos }
+    let frac_end: u64 = exp_pos
+
+    // Skip leading zeros in integral part
+    let i: u64 = start
+    while i < int_end && (src[i] == 48u8 || src[i] == 95u8) {
+        i += 1u64
+    }
+    let has_int: bool = i < int_end
+
+    let f_start: u64 = frac_start
+    let skipped_frac_zeros: i64 = 0i64
+    if !has_int {
+        while f_start < frac_end && (src[f_start] == 48u8 || src[f_start] == 95u8) {
+            if src[f_start] == 48u8 {
+                skipped_frac_zeros += 1i64
+            }
+            f_start += 1u64
+        }
+    }
+
+    // Find first non-zero hex digit
+    let lead_digit: u32 = 0u32
+    let in_int_phase: bool = has_int
+    if has_int {
+        lead_digit = hex_val(src[i]).to_u32()
+        i += 1u64
+    } else if f_start < frac_end {
+        lead_digit = hex_val(src[f_start]).to_u32()
+        f_start += 1u64
+    } else {
+        // Exact +0.0 or -0.0
+        return if negative { msb } else { 0u32 }
+    }
+
+    let lz: i64 = (lead_digit.to_u8().leading_zeros().to_i64()) - 4i64
+    let exponent: i64 = if has_int { 1i64 } else { -skipped_frac_zeros }
+    let sig_pos: i64 = 32i64 - (4i64 - lz)
+    let significand: u32 = lead_digit << sig_pos.to_u32()
+    let discarded_extra: bool = false
+    exponent = exponent * 4i64 - (lz + 1i64)
+
+    // Process remaining integral digits
+    if in_int_phase {
+        while i < int_end {
+            let b: u8 = src[i]
+            i += 1u64
+            if b == 95u8 { continue }
+            let d: u32 = hex_val(b).to_u32()
+            if exponent < 1_000_000i64 {
+                exponent += 4i64
+            }
+            if sig_pos > -4i64 {
+                sig_pos -= 4i64
+            }
+            if sig_pos >= 0i64 {
+                significand |= d << sig_pos.to_u32()
+            } else if sig_pos > -4i64 {
+                let sh: u32 = (-sig_pos).to_u32()
+                significand |= d >> sh
+                let rem_mask: u32 = (1u32 << sh) - 1u32
+                if (d & rem_mask) != 0u32 {
+                    discarded_extra = true
+                }
+            } else if d != 0u32 {
+                discarded_extra = true
+            }
+        }
+    }
+
+    // Process remaining fractional digits
+    let fi: u64 = f_start
+    while fi < frac_end {
+        let b: u8 = src[fi]
+        fi += 1u64
+        if b == 95u8 { continue }
+        let d: u32 = hex_val(b).to_u32()
+        if sig_pos > -4i64 {
+            sig_pos -= 4i64
+        }
+        if sig_pos >= 0i64 {
+            significand |= d << sig_pos.to_u32()
+        } else if sig_pos > -4i64 {
+            let sh: u32 = (-sig_pos).to_u32()
+            significand |= d >> sh
+            let rem_mask: u32 = (1u32 << sh) - 1u32
+            if (d & rem_mask) != 0u32 {
+                discarded_extra = true
+            }
+        } else if d != 0u32 {
+            discarded_extra = true
+        }
+    }
+
+    if exp_pos < end {
+        exponent += parse_clamped_exp(src, exp_pos + 1u64, end)
+    }
+
+    let enc_exp: u32 = 0u32
+    let enc_sig: u32 = 0u32
+    let disc_sig: u32 = 0u32
+    if exponent <= -bias {
+        let shift: i64 = exp_offset + exponent + bias
+        if shift == 0i64 {
+            disc_sig = significand
+        } else if shift > 0i64 && shift < 32i64 {
+            enc_sig = significand >> (32i64 - shift).to_u32()
+            disc_sig = significand << shift.to_u32()
+        }
+    } else if exponent <= bias {
+        enc_exp = ((exponent + bias).to_u32()) << 23u32
+        enc_sig = (significand >> 8u32) & signif_mask
+        disc_sig = significand << 24u32
+    } else {
+        fail make_error(src, err_off, .NumberOutOfRange, "f32 hexfloat overflows to infinity")
+    }
+
+    let round_up: bool = (disc_sig & msb) != 0u32
+        && (((disc_sig & ~msb) != 0u32) || discarded_extra || ((enc_sig & 1u32) != 0u32))
+    let bits: u32 = (enc_exp | enc_sig) + (if round_up { 1u32 } else { 0u32 })
+    if (bits & exp_mask) == exp_mask {
+        fail make_error(src, err_off, .NumberOutOfRange, "f32 hexfloat rounds to infinity")
+    }
+    if negative { bits | msb } else { bits }
+}
+
+/// Exact IEEE-754 hexfloat parser for `f64` (`width=64, exp_bits=11, bias=1023, signif_bits=52`).
+priv fn parse_hexfloat_f64(src: [u8], start: u64, end: u64, negative: bool, err_off: u64) -> u64 fails { WatError } {
+    let msb: u64 = 0x8000_0000_0000_0000u64
+    let signif_mask: u64 = 0x000F_FFFF_FFFF_FFFFu64
+    let exp_mask: u64 = 0x7FF0_0000_0000_0000u64
+    let exp_offset: i64 = 52i64
+    let bias: i64 = 1023i64
+
+    let dot_pos: u64 = end
+    let exp_pos: u64 = end
+    let k: u64 = start
+    while k < end {
+        let b: u8 = src[k]
+        if b == 46u8 && dot_pos == end {
+            dot_pos = k
+        } else if b == 112u8 || b == 80u8 {
+            exp_pos = k
+            break
+        }
+        k += 1u64
+    }
+
+    let int_end: u64 = if dot_pos < exp_pos { dot_pos } else { exp_pos }
+    let frac_start: u64 = if dot_pos < exp_pos { dot_pos + 1u64 } else { exp_pos }
+    let frac_end: u64 = exp_pos
+
+    let i: u64 = start
+    while i < int_end && (src[i] == 48u8 || src[i] == 95u8) {
+        i += 1u64
+    }
+    let has_int: bool = i < int_end
+
+    let f_start: u64 = frac_start
+    let skipped_frac_zeros: i64 = 0i64
+    if !has_int {
+        while f_start < frac_end && (src[f_start] == 48u8 || src[f_start] == 95u8) {
+            if src[f_start] == 48u8 {
+                skipped_frac_zeros += 1i64
+            }
+            f_start += 1u64
+        }
+    }
+
+    let lead_digit: u64 = 0u64
+    let in_int_phase: bool = has_int
+    if has_int {
+        lead_digit = hex_val(src[i]).to_u64()
+        i += 1u64
+    } else if f_start < frac_end {
+        lead_digit = hex_val(src[f_start]).to_u64()
+        f_start += 1u64
+    } else {
+        return if negative { msb } else { 0u64 }
+    }
+
+    let lz: i64 = (lead_digit.to_u8().leading_zeros().to_i64()) - 4i64
+    let exponent: i64 = if has_int { 1i64 } else { -skipped_frac_zeros }
+    let sig_pos: i64 = 64i64 - (4i64 - lz)
+    let significand: u64 = lead_digit << sig_pos.to_u64()
+    let discarded_extra: bool = false
+    exponent = exponent * 4i64 - (lz + 1i64)
+
+    if in_int_phase {
+        while i < int_end {
+            let b: u8 = src[i]
+            i += 1u64
+            if b == 95u8 { continue }
+            let d: u64 = hex_val(b).to_u64()
+            if exponent < 1_000_000i64 {
+                exponent += 4i64
+            }
+            if sig_pos > -4i64 {
+                sig_pos -= 4i64
+            }
+            if sig_pos >= 0i64 {
+                significand |= d << sig_pos.to_u64()
+            } else if sig_pos > -4i64 {
+                let sh: u64 = (-sig_pos).to_u64()
+                significand |= d >> sh
+                let rem_mask: u64 = (1u64 << sh) - 1u64
+                if (d & rem_mask) != 0u64 {
+                    discarded_extra = true
+                }
+            } else if d != 0u64 {
+                discarded_extra = true
+            }
+        }
+    }
+
+    let fi: u64 = f_start
+    while fi < frac_end {
+        let b: u8 = src[fi]
+        fi += 1u64
+        if b == 95u8 { continue }
+        let d: u64 = hex_val(b).to_u64()
+        if sig_pos > -4i64 {
+            sig_pos -= 4i64
+        }
+        if sig_pos >= 0i64 {
+            significand |= d << sig_pos.to_u64()
+        } else if sig_pos > -4i64 {
+            let sh: u64 = (-sig_pos).to_u64()
+            significand |= d >> sh
+            let rem_mask: u64 = (1u64 << sh) - 1u64
+            if (d & rem_mask) != 0u64 {
+                discarded_extra = true
+            }
+        } else if d != 0u64 {
+            discarded_extra = true
+        }
+    }
+
+    if exp_pos < end {
+        exponent += parse_clamped_exp(src, exp_pos + 1u64, end)
+    }
+
+    let enc_exp: u64 = 0u64
+    let enc_sig: u64 = 0u64
+    let disc_sig: u64 = 0u64
+    if exponent <= -bias {
+        let shift: i64 = exp_offset + exponent + bias
+        if shift == 0i64 {
+            disc_sig = significand
+        } else if shift > 0i64 && shift < 64i64 {
+            enc_sig = significand >> (64i64 - shift).to_u64()
+            disc_sig = significand << shift.to_u64()
+        }
+    } else if exponent <= bias {
+        enc_exp = ((exponent + bias).to_u64()) << 52u64
+        enc_sig = (significand >> 11u64) & signif_mask
+        disc_sig = significand << 53u64
+    } else {
+        fail make_error(src, err_off, .NumberOutOfRange, "f64 hexfloat overflows to infinity")
+    }
+
+    let round_up: bool = (disc_sig & msb) != 0u64
+        && (((disc_sig & ~msb) != 0u64) || discarded_extra || ((enc_sig & 1u64) != 0u64))
+    let bits: u64 = (enc_exp | enc_sig) + (if round_up { 1u64 } else { 0u64 })
+    if (bits & exp_mask) == exp_mask {
+        fail make_error(src, err_off, .NumberOutOfRange, "f64 hexfloat rounds to infinity")
+    }
+    if negative { bits | msb } else { bits }
+}
+
+/// Normalize a WAT decimal float literal (removing `_` and ensuring trailing `.` has a `0`)
+/// so `std.num.parse_f32_bytes` / `std.num.parse_f64_bytes` can parse it cleanly.
+priv fn normalize_dec_float(src: [u8], start: u64, end: u64, negative: bool) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity((end - start) + 4u64)
+    if negative {
+        buf.push(45u8)
+    }
+    let i: u64 = start
+    while i < end {
+        let b: u8 = src[i]
+        if b == 95u8 {
+            i += 1u64
+        } else if b == 46u8 {
+            buf.push(46u8)
+            // If '.' is at end or immediately followed by 'e'/'E', insert '0'
+            if i + 1u64 >= end || src[i + 1u64] == 101u8 || src[i + 1u64] == 69u8 {
+                buf.push(48u8)
+            }
+            i += 1u64
+        } else {
+            buf.push(b)
+            i += 1u64
+        }
+    }
+    buf
+}
+
+/// Parse a WAT `f32` literal token (`Float` or `Integer`) into its exact IEEE-754 `u32` bit pattern.
+pub fn parse_f32_bits(src: [u8], tok: Token) -> u32 fails { WatError } {
+    if tok.kind != .Float && tok.kind != .Integer {
+        fail make_error(src, tok.start, .UnexpectedToken, "expected f32 literal")
+    }
+    let i: u64 = tok.start
+    let negative: bool = false
+    if src[i] == 45u8 {
+        negative = true
+        i += 1u64
+    } else if src[i] == 43u8 {
+        i += 1u64
+    }
+    let sign_bit: u32 = if negative { 0x8000_0000u32 } else { 0u32 }
+    if slice_eq(src, i, tok.end, "inf") {
+        return sign_bit | 0x7F80_0000u32
+    }
+    if slice_eq(src, i, tok.end, "nan")
+        || slice_eq(src, i, tok.end, "nan:canonical")
+        || slice_eq(src, i, tok.end, "nan:arithmetic")
+    {
+        return sign_bit | 0x7FC0_0000u32
+    }
+    if slice_starts_with(src, i, tok.end, "nan:0x") {
+        let payload: u64 = parse_unsigned_mag(src, i + 6u64, tok.end, true, tok.start)?
+        if payload == 0u64 || payload > 0x007F_FFFFu64 {
+            fail make_error(src, tok.start, .NumberOutOfRange, "f32 NaN payload out of range (must be 1..=0x7fffff)")
+        }
+        return sign_bit | 0x7F80_0000u32 | payload.to_u32()
+    }
+    if slice_starts_with(src, i, tok.end, "0x") {
+        return parse_hexfloat_f32(src, i + 2u64, tok.end, negative, tok.start)?
+    }
+    let clean: Vec<u8> = normalize_dec_float(src, i, tok.end, negative)
+    let f: f32 = try { std.num.parse_f32_bytes(clean.view_of())? } catch {
+        std.Malformed { .. } => fail make_error(src, tok.start, .InvalidNumber, "malformed f32 literal")
+    }
+    let bits: u32 = f.to_bits()
+    if (bits & 0x7F80_0000u32) == 0x7F80_0000u32 {
+        fail make_error(src, tok.start, .NumberOutOfRange, "f32 decimal literal overflows to infinity")
+    }
+    bits
+}
+
+/// Parse a WAT `f64` literal token (`Float` or `Integer`) into its exact IEEE-754 `u64` bit pattern.
+pub fn parse_f64_bits(src: [u8], tok: Token) -> u64 fails { WatError } {
+    if tok.kind != .Float && tok.kind != .Integer {
+        fail make_error(src, tok.start, .UnexpectedToken, "expected f64 literal")
+    }
+    let i: u64 = tok.start
+    let negative: bool = false
+    if src[i] == 45u8 {
+        negative = true
+        i += 1u64
+    } else if src[i] == 43u8 {
+        i += 1u64
+    }
+    let sign_bit: u64 = if negative { 0x8000_0000_0000_0000u64 } else { 0u64 }
+    if slice_eq(src, i, tok.end, "inf") {
+        return sign_bit | 0x7FF0_0000_0000_0000u64
+    }
+    if slice_eq(src, i, tok.end, "nan")
+        || slice_eq(src, i, tok.end, "nan:canonical")
+        || slice_eq(src, i, tok.end, "nan:arithmetic")
+    {
+        return sign_bit | 0x7FF8_0000_0000_0000u64
+    }
+    if slice_starts_with(src, i, tok.end, "nan:0x") {
+        let payload: u64 = parse_unsigned_mag(src, i + 6u64, tok.end, true, tok.start)?
+        if payload == 0u64 || payload > 0x000F_FFFF_FFFF_FFFFu64 {
+            fail make_error(src, tok.start, .NumberOutOfRange, "f64 NaN payload out of range (must be 1..=0xfffffffffffff)")
+        }
+        return sign_bit | 0x7FF0_0000_0000_0000u64 | payload
+    }
+    if slice_starts_with(src, i, tok.end, "0x") {
+        return parse_hexfloat_f64(src, i + 2u64, tok.end, negative, tok.start)?
+    }
+    let clean: Vec<u8> = normalize_dec_float(src, i, tok.end, negative)
+    let f: f64 = try { std.num.parse_f64_bytes(clean.view_of())? } catch {
+        std.Malformed { .. } => fail make_error(src, tok.start, .InvalidNumber, "malformed f64 literal")
+    }
+    let bits: u64 = f.to_bits()
+    if (bits & 0x7FF0_0000_0000_0000u64) == 0x7FF0_0000_0000_0000u64 {
+        fail make_error(src, tok.start, .NumberOutOfRange, "f64 decimal literal overflows to infinity")
+    }
+    bits
+}

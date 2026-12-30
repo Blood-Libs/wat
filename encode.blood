@@ -1,0 +1,719 @@
+/// Canonical WebAssembly 1.0/2.0 binary encoder (`\0asm\x01\x00\x00\x00`).
+/// Reuses single scratch section and function-body buffers to avoid wasted allocations.
+namespace wat
+
+/// Encode an unsigned 32-bit integer as canonical ULEB128 into `out`.
+pub fn push_leb_u32(mut out: Vec<u8>, val: u32) {
+    let v: u32 = val
+    while true {
+        let byte: u8 = (v & 0x7Fu32).to_u8()
+        v = v >> 7u32
+        if v == 0u32 {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// Encode an unsigned 64-bit integer as canonical ULEB128 into `out`.
+pub fn push_leb_u64(mut out: Vec<u8>, val: u64) {
+    let v: u64 = val
+    while true {
+        let byte: u8 = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// Encode a signed 32-bit integer as canonical SLEB128 into `out`.
+pub fn push_leb_i32(mut out: Vec<u8>, val: i32) {
+    let v: i32 = val
+    while true {
+        let byte: u8 = (v & 0x7Fi32).to_u8()
+        v = v >> 7i32
+        let sign_bit: bool = (byte & 0x40u8) != 0u8
+        if (v == 0i32 && !sign_bit) || (v == -1i32 && sign_bit) {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// Encode a signed 64-bit integer (also used for `s33` blocktype indices) as canonical SLEB128.
+pub fn push_leb_i64(mut out: Vec<u8>, val: i64) {
+    let v: i64 = val
+    while true {
+        let byte: u8 = (v & 0x7Fi64).to_u8()
+        v = v >> 7i64
+        let sign_bit: bool = (byte & 0x40u8) != 0u8
+        if (v == 0i64 && !sign_bit) || (v == -1i64 && sign_bit) {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// Encode a little-endian `u32` (IEEE-754 `f32` bits) into `out`.
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Encode a little-endian `u64` (IEEE-754 `f64` bits) into `out`.
+pub fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+/// Encode a length-prefixed UTF-8 WebAssembly name into `out`.
+priv fn push_wasm_name(mut out: Vec<u8>, s: str) {
+    let b: [u8] = s
+    push_leb_u32(mut out, b.len.to_u32())
+    out.push_bytes(b)
+}
+
+/// Encode `Limits` (`flags`, `min`, optional `max`).
+priv fn push_limits(mut out: Vec<u8>, lim: Limits) {
+    let flags: u8 = 0u8
+    if lim.max.is_some() {
+        flags |= 0x01u8
+    }
+    if lim.shared {
+        flags |= 0x02u8
+    }
+    if lim.is64 {
+        flags |= 0x04u8
+    }
+    out.push(flags)
+    if lim.is64 {
+        push_leb_u64(mut out, lim.min)
+        if lim.max is .Some(mx) {
+            push_leb_u64(mut out, mx)
+        }
+    } else {
+        push_leb_u32(mut out, lim.min.to_u32())
+        if lim.max is .Some(mx) {
+            push_leb_u32(mut out, mx.to_u32())
+        }
+    }
+}
+
+/// Encode a WebAssembly `BlockType` (`0x40` empty, single `ValType`, or `s33` type index).
+priv fn push_block_type(mut out: Vec<u8>, bt: BlockType) fails { WatError } {
+    if bt.ty.index is .Some(idx) {
+        let n: u32 = idx.as_u32()?
+        push_leb_i64(mut out, n.to_i64())
+    } else if bt.ty.inline is .Some(ft) {
+        if ft.results.len() == 1u64 {
+            out.push(ft.results[0u64].as_byte())
+        } else {
+            out.push(0x40u8)
+        }
+    } else {
+        out.push(0x40u8)
+    }
+}
+
+/// Encode a `MemArg` (`align_log2` with multi-memory bit 6 when `mem != 0`, optional `mem`, `offset`).
+priv fn push_memarg(mut out: Vec<u8>, ma: MemArg) fails { WatError } {
+    let mem_idx: u32 = ma.memory.as_u32()?
+    if mem_idx == 0u32 {
+        push_leb_u32(mut out, ma.align_log2)
+        push_leb_u64(mut out, ma.offset)
+    } else {
+        push_leb_u32(mut out, ma.align_log2 | 64u32)
+        push_leb_u32(mut out, mem_idx)
+        push_leb_u64(mut out, ma.offset)
+    }
+}
+
+/// Encode a memory load/store opcode byte followed by its `MemArg`.
+priv fn encode_mem_op(mut out: Vec<u8>, opcode: u8, ma: MemArg) fails { WatError } {
+    out.push(opcode)
+    push_memarg(mut out, ma)?
+}
+
+/// Encode one resolved instruction into `out`.
+priv fn encode_instr(mut out: Vec<u8>, ins: Instr) fails { WatError } {
+    match ins {
+        // Control
+        .Unreachable => out.push(0x00u8),
+        .Nop => out.push(0x01u8),
+        .Block(bt) => {
+            out.push(0x02u8)
+            push_block_type(mut out, bt)?
+        }
+        .Loop(bt) => {
+            out.push(0x03u8)
+            push_block_type(mut out, bt)?
+        }
+        .If(bt) => {
+            out.push(0x04u8)
+            push_block_type(mut out, bt)?
+        }
+        .Else { .. } => out.push(0x05u8),
+        .End { .. } => out.push(0x0Bu8),
+        .Br(idx) => {
+            out.push(0x0Cu8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .BrIf(idx) => {
+            out.push(0x0Du8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .BrTable(bt) => {
+            out.push(0x0Eu8)
+            push_leb_u32(mut out, bt.targets.len().to_u32())
+            for t in bt.targets {
+                push_leb_u32(mut out, t.as_u32()?)
+            }
+            push_leb_u32(mut out, bt.default_target.as_u32()?)
+        }
+        .Return => out.push(0x0Fu8),
+        .Call(idx) => {
+            out.push(0x10u8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .CallIndirect(ci) => {
+            out.push(0x11u8)
+            let ty_idx: u32 = match ci.ty.index {
+                .Some(ti) => ti.as_u32()?,
+                .None => fail make_error_at(ci.ty.offset, .InvalidModule, "unresolved call_indirect type"),
+            }
+            push_leb_u32(mut out, ty_idx)
+            push_leb_u32(mut out, ci.table.as_u32()?)
+        }
+
+        // Parametric
+        .Drop => out.push(0x1Au8),
+        .Select(opt_tys) => {
+            match opt_tys {
+                .None => out.push(0x1Bu8),
+                .Some(tys) => {
+                    out.push(0x1Cu8)
+                    push_leb_u32(mut out, tys.len().to_u32())
+                    for t in tys {
+                        out.push(t.as_byte())
+                    }
+                }
+            }
+        }
+
+        // Variable
+        .LocalGet(idx) => {
+            out.push(0x20u8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .LocalSet(idx) => {
+            out.push(0x21u8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .LocalTee(idx) => {
+            out.push(0x22u8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .GlobalGet(idx) => {
+            out.push(0x23u8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .GlobalSet(idx) => {
+            out.push(0x24u8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+
+        // Table
+        .TableGet(idx) => {
+            out.push(0x25u8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .TableSet(idx) => {
+            out.push(0x26u8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .TableInit(ti) => {
+            out.push(0xFCu8)
+            out.push(0x0Cu8)
+            push_leb_u32(mut out, ti.elem.as_u32()?)
+            push_leb_u32(mut out, ti.table.as_u32()?)
+        }
+        .ElemDrop(idx) => {
+            out.push(0xFCu8)
+            out.push(0x0Du8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .TableCopy(tc) => {
+            out.push(0xFCu8)
+            out.push(0x0Eu8)
+            push_leb_u32(mut out, tc.dst.as_u32()?)
+            push_leb_u32(mut out, tc.src.as_u32()?)
+        }
+        .TableGrow(idx) => {
+            out.push(0xFCu8)
+            out.push(0x0Fu8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .TableSize(idx) => {
+            out.push(0xFCu8)
+            out.push(0x10u8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .TableFill(idx) => {
+            out.push(0xFCu8)
+            out.push(0x11u8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+
+        // Memory load / store
+        .I32Load(ma) => encode_mem_op(mut out, 0x28u8, ma)?,
+        .I64Load(ma) => encode_mem_op(mut out, 0x29u8, ma)?,
+        .F32Load(ma) => encode_mem_op(mut out, 0x2Au8, ma)?,
+        .F64Load(ma) => encode_mem_op(mut out, 0x2Bu8, ma)?,
+        .I32Load8S(ma) => encode_mem_op(mut out, 0x2Cu8, ma)?,
+        .I32Load8U(ma) => encode_mem_op(mut out, 0x2Du8, ma)?,
+        .I32Load16S(ma) => encode_mem_op(mut out, 0x2Eu8, ma)?,
+        .I32Load16U(ma) => encode_mem_op(mut out, 0x2Fu8, ma)?,
+        .I64Load8S(ma) => encode_mem_op(mut out, 0x30u8, ma)?,
+        .I64Load8U(ma) => encode_mem_op(mut out, 0x31u8, ma)?,
+        .I64Load16S(ma) => encode_mem_op(mut out, 0x32u8, ma)?,
+        .I64Load16U(ma) => encode_mem_op(mut out, 0x33u8, ma)?,
+        .I64Load32S(ma) => encode_mem_op(mut out, 0x34u8, ma)?,
+        .I64Load32U(ma) => encode_mem_op(mut out, 0x35u8, ma)?,
+        .I32Store(ma) => encode_mem_op(mut out, 0x36u8, ma)?,
+        .I64Store(ma) => encode_mem_op(mut out, 0x37u8, ma)?,
+        .F32Store(ma) => encode_mem_op(mut out, 0x38u8, ma)?,
+        .F64Store(ma) => encode_mem_op(mut out, 0x39u8, ma)?,
+        .I32Store8(ma) => encode_mem_op(mut out, 0x3Au8, ma)?,
+        .I32Store16(ma) => encode_mem_op(mut out, 0x3Bu8, ma)?,
+        .I64Store8(ma) => encode_mem_op(mut out, 0x3Cu8, ma)?,
+        .I64Store16(ma) => encode_mem_op(mut out, 0x3Du8, ma)?,
+        .I64Store32(ma) => encode_mem_op(mut out, 0x3Eu8, ma)?,
+
+        // Memory size / grow / bulk
+        .MemorySize(idx) => {
+            out.push(0x3Fu8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .MemoryGrow(idx) => {
+            out.push(0x40u8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .MemoryInit(mi) => {
+            out.push(0xFCu8)
+            out.push(0x08u8)
+            push_leb_u32(mut out, mi.data.as_u32()?)
+            push_leb_u32(mut out, mi.memory.as_u32()?)
+        }
+        .DataDrop(idx) => {
+            out.push(0xFCu8)
+            out.push(0x09u8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+        .MemoryCopy(mc) => {
+            out.push(0xFCu8)
+            out.push(0x0Au8)
+            push_leb_u32(mut out, mc.dst.as_u32()?)
+            push_leb_u32(mut out, mc.src.as_u32()?)
+        }
+        .MemoryFill(idx) => {
+            out.push(0xFCu8)
+            out.push(0x0Bu8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+
+        // Reference
+        .RefNull(ht) => {
+            out.push(0xD0u8)
+            out.push(ht.as_byte())
+        }
+        .RefIsNull => out.push(0xD1u8),
+        .RefFunc(idx) => {
+            out.push(0xD2u8)
+            push_leb_u32(mut out, idx.as_u32()?)
+        }
+
+        // Constants
+        .I32Const(v) => {
+            out.push(0x41u8)
+            push_leb_i32(mut out, v)
+        }
+        .I64Const(v) => {
+            out.push(0x42u8)
+            push_leb_i64(mut out, v)
+        }
+        .F32Const(bits) => {
+            out.push(0x43u8)
+            push_u32_le(mut out, bits)
+        }
+        .F64Const(bits) => {
+            out.push(0x44u8)
+            push_u64_le(mut out, bits)
+        }
+
+        // Numeric / conversion / sign-ext / trunc-sat
+        .Numeric(op) => encode_numeric_op(mut out, op),
+    }
+}
+
+/// Encode a constant expression terminated with `0x0B` (`end`).
+priv fn encode_const_expr(mut out: Vec<u8>, instrs: [Instr]) fails { WatError } {
+    for ins in instrs {
+        encode_instr(mut out, ins)?
+    }
+    out.push(0x0Bu8)
+}
+
+/// Flush `sec` as a length-prefixed WebAssembly section into `out` and clear `sec` for reuse.
+priv fn flush_section(mut out: Vec<u8>, section_id: u8, mut sec: Vec<u8>) {
+    out.push(section_id)
+    push_leb_u32(mut out, sec.len().to_u32())
+    out.push_bytes(sec.view_of())
+    sec.clear()
+}
+
+/// Return `true` if any instruction in `instrs` requires the WebAssembly 2.0 `DataCount` section.
+priv fn expr_needs_data_count(instrs: [Instr]) -> bool {
+    for ins in instrs {
+        if ins is .MemoryInit(_) | .DataDrop(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Encode an already-resolved `Module` into canonical WebAssembly 1.0/2.0 binary bytes.
+pub fn encode_resolved(module: Module) -> Vec<u8> fails { WatError } {
+    let fields: Vec<ModuleField> = match module.kind {
+        .Binary(raw) => return raw.clone(),
+        .Text(fs) => fs.clone(),
+    }
+
+    let type_idxs: Vec<u64> = []
+    let import_idxs: Vec<u64> = []
+    let func_idxs: Vec<u64> = []
+    let table_idxs: Vec<u64> = []
+    let memory_idxs: Vec<u64> = []
+    let global_idxs: Vec<u64> = []
+    let export_idxs: Vec<u64> = []
+    let start_idxs: Vec<u64> = []
+    let elem_idxs: Vec<u64> = []
+    let data_idxs: Vec<u64> = []
+    let need_data_count: bool = false
+
+    let i: u64 = 0u64
+    while i < fields.len() {
+        match fields[i] {
+            .Type(_) => type_idxs.push(i),
+            .Import(_) => import_idxs.push(i),
+            .Func(f) => {
+                func_idxs.push(i)
+                if !need_data_count {
+                    if f.body is .Defined { body, .. } {
+                        if expr_needs_data_count(body.view_of()) {
+                            need_data_count = true
+                        }
+                    }
+                }
+            }
+            .Table(_) => table_idxs.push(i),
+            .Memory(_) => memory_idxs.push(i),
+            .Global(_) => global_idxs.push(i),
+            .Export(_) => export_idxs.push(i),
+            .Start { .. } => start_idxs.push(i),
+            .Elem(_) => elem_idxs.push(i),
+            .Data(_) => data_idxs.push(i),
+        }
+        i += 1u64
+    }
+
+    // Magic header `\0asm` + version `1`
+    let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    let sec: Vec<u8> = []
+    let body_buf: Vec<u8> = []
+
+    // Section 1: Type
+    if !type_idxs.is_empty() {
+        push_leb_u32(mut sec, type_idxs.len().to_u32())
+        for idx in type_idxs {
+            if fields[idx] is .Type(td) {
+                sec.push(0x60u8)
+                push_leb_u32(mut sec, td.func.params.len().to_u32())
+                for p in td.func.params {
+                    sec.push(p.ty.as_byte())
+                }
+                push_leb_u32(mut sec, td.func.results.len().to_u32())
+                for r in td.func.results {
+                    sec.push(r.as_byte())
+                }
+            }
+        }
+        flush_section(mut out, 1u8, mut sec)
+    }
+
+    // Section 2: Import
+    if !import_idxs.is_empty() {
+        push_leb_u32(mut sec, import_idxs.len().to_u32())
+        for idx in import_idxs {
+            if fields[idx] is .Import(imp) {
+                push_wasm_name(mut sec, imp.module)
+                push_wasm_name(mut sec, imp.name)
+                match imp.kind {
+                    .Func(tu) => {
+                        sec.push(0x00u8)
+                        let ti: u32 = match tu.index {
+                            .Some(t) => t.as_u32()?,
+                            .None => fail make_error_at(tu.offset, .InvalidModule, "unresolved import func type"),
+                        }
+                        push_leb_u32(mut sec, ti)
+                    }
+                    .Table(tt) => {
+                        sec.push(0x01u8)
+                        sec.push(tt.elem.as_byte())
+                        push_limits(mut sec, tt.limits)
+                    }
+                    .Memory(mt) => {
+                        sec.push(0x02u8)
+                        push_limits(mut sec, mt.limits)
+                    }
+                    .Global(gt) => {
+                        sec.push(0x03u8)
+                        sec.push(gt.ty.as_byte())
+                        sec.push(if gt.mutable { 0x01u8 } else { 0x00u8 })
+                    }
+                }
+            }
+        }
+        flush_section(mut out, 2u8, mut sec)
+    }
+
+    // Section 3: Function
+    if !func_idxs.is_empty() {
+        push_leb_u32(mut sec, func_idxs.len().to_u32())
+        for idx in func_idxs {
+            if fields[idx] is .Func(f) {
+                let ti: u32 = match f.ty.index {
+                    .Some(t) => t.as_u32()?,
+                    .None => fail make_error_at(f.ty.offset, .InvalidModule, "unresolved function type"),
+                }
+                push_leb_u32(mut sec, ti)
+            }
+        }
+        flush_section(mut out, 3u8, mut sec)
+    }
+
+    // Section 4: Table
+    if !table_idxs.is_empty() {
+        push_leb_u32(mut sec, table_idxs.len().to_u32())
+        for idx in table_idxs {
+            if fields[idx] is .Table(t) {
+                if t.kind is .Normal(tt) {
+                    sec.push(tt.elem.as_byte())
+                    push_limits(mut sec, tt.limits)
+                }
+            }
+        }
+        flush_section(mut out, 4u8, mut sec)
+    }
+
+    // Section 5: Memory
+    if !memory_idxs.is_empty() {
+        push_leb_u32(mut sec, memory_idxs.len().to_u32())
+        for idx in memory_idxs {
+            if fields[idx] is .Memory(m) {
+                if m.kind is .Normal(mt) {
+                    push_limits(mut sec, mt.limits)
+                }
+            }
+        }
+        flush_section(mut out, 5u8, mut sec)
+    }
+
+    // Section 6: Global
+    if !global_idxs.is_empty() {
+        push_leb_u32(mut sec, global_idxs.len().to_u32())
+        for idx in global_idxs {
+            if fields[idx] is .Global(g) {
+                sec.push(g.ty.ty.as_byte())
+                sec.push(if g.ty.mutable { 0x01u8 } else { 0x00u8 })
+                if g.kind is .Defined(init) {
+                    encode_const_expr(mut sec, init.view_of())?
+                }
+            }
+        }
+        flush_section(mut out, 6u8, mut sec)
+    }
+
+    // Section 7: Export
+    if !export_idxs.is_empty() {
+        push_leb_u32(mut sec, export_idxs.len().to_u32())
+        for idx in export_idxs {
+            if fields[idx] is .Export(exp) {
+                push_wasm_name(mut sec, exp.name)
+                sec.push(exp.kind.as_byte())
+                push_leb_u32(mut sec, exp.index.as_u32()?)
+            }
+        }
+        flush_section(mut out, 7u8, mut sec)
+    }
+
+    // Section 8: Start
+    if !start_idxs.is_empty() {
+        if fields[start_idxs[0u64]] is .Start { index, .. } {
+            push_leb_u32(mut sec, index.as_u32()?)
+            flush_section(mut out, 8u8, mut sec)
+        }
+    }
+
+    // Section 9: Element
+    if !elem_idxs.is_empty() {
+        push_leb_u32(mut sec, elem_idxs.len().to_u32())
+        for idx in elem_idxs {
+            if fields[idx] is .Elem(e) {
+                let expr_bit: u32 = match e.payload {
+                    .FuncIndices(_) => 0u32,
+                    .Exprs { .. } => 4u32,
+                }
+                let encode_ty: bool = false
+                match e.mode {
+                    .Passive => {
+                        push_leb_u32(mut sec, 1u32 | expr_bit)
+                        encode_ty = true
+                    }
+                    .Declared => {
+                        push_leb_u32(mut sec, 3u32 | expr_bit)
+                        encode_ty = true
+                    }
+                    .Active { table, offset } => {
+                        let use_mvp: bool = match table {
+                            .None => match e.payload {
+                                .FuncIndices(_) => true,
+                                .Exprs { ty: .FuncRef, .. } => true,
+                                .Exprs { ty: .ExternRef, .. } => false,
+                            }
+                            .Some(_) => false,
+                        }
+                        if use_mvp {
+                            push_leb_u32(mut sec, expr_bit)
+                        } else {
+                            push_leb_u32(mut sec, 2u32 | expr_bit)
+                            let tidx: u32 = match table {
+                                .Some(ti) => ti.as_u32()?,
+                                .None => 0u32,
+                            }
+                            push_leb_u32(mut sec, tidx)
+                            encode_ty = true
+                        }
+                        encode_const_expr(mut sec, offset.view_of())?
+                    }
+                }
+                match e.payload {
+                    .FuncIndices(fidxs) => {
+                        if encode_ty {
+                            sec.push(0x00u8)
+                        }
+                        push_leb_u32(mut sec, fidxs.len().to_u32())
+                        for fi in fidxs {
+                            push_leb_u32(mut sec, fi.as_u32()?)
+                        }
+                    }
+                    .Exprs { ty, items } => {
+                        if encode_ty {
+                            sec.push(ty.as_byte())
+                        }
+                        push_leb_u32(mut sec, items.len().to_u32())
+                        for item in items {
+                            encode_const_expr(mut sec, item.view_of())?
+                        }
+                    }
+                }
+            }
+        }
+        flush_section(mut out, 9u8, mut sec)
+    }
+
+    // Section 12: DataCount (emitted before Code iff bulk memory.init / data.drop is used)
+    if need_data_count {
+        push_leb_u32(mut sec, data_idxs.len().to_u32())
+        flush_section(mut out, 12u8, mut sec)
+    }
+
+    // Section 10: Code
+    if !func_idxs.is_empty() {
+        push_leb_u32(mut sec, func_idxs.len().to_u32())
+        for idx in func_idxs {
+            if fields[idx] is .Func(f) {
+                if f.body is .Defined { locals, body } {
+                    body_buf.clear()
+                    // Run-length encode consecutive locals of the same ValType
+                    let runs: Vec<(u32, ValType)> = []
+                    for loc in locals {
+                        if !runs.is_empty() && runs[runs.len() - 1u64].1 == loc.ty {
+                            let last: u64 = runs.len() - 1u64
+                            runs[last].0 += 1u32
+                        } else {
+                            runs.push((1u32, loc.ty))
+                        }
+                    }
+                    push_leb_u32(mut body_buf, runs.len().to_u32())
+                    for run in runs {
+                        push_leb_u32(mut body_buf, run.0)
+                        body_buf.push(run.1.as_byte())
+                    }
+                    for ins in body {
+                        encode_instr(mut body_buf, ins)?
+                    }
+                    body_buf.push(0x0Bu8)
+
+                    push_leb_u32(mut sec, body_buf.len().to_u32())
+                    sec.push_bytes(body_buf.view_of())
+                }
+            }
+        }
+        flush_section(mut out, 10u8, mut sec)
+    }
+
+    // Section 11: Data
+    if !data_idxs.is_empty() {
+        push_leb_u32(mut sec, data_idxs.len().to_u32())
+        for idx in data_idxs {
+            if fields[idx] is .Data(d) {
+                match d.mode {
+                    .Passive => {
+                        sec.push(0x01u8)
+                    }
+                    .Active { memory, offset } => {
+                        let midx: u32 = memory.as_u32()?
+                        if midx == 0u32 {
+                            sec.push(0x00u8)
+                        } else {
+                            sec.push(0x02u8)
+                            push_leb_u32(mut sec, midx)
+                        }
+                        encode_const_expr(mut sec, offset.view_of())?
+                    }
+                }
+                push_leb_u32(mut sec, d.bytes.len().to_u32())
+                sec.push_bytes(d.bytes.view_of())
+            }
+        }
+        flush_section(mut out, 11u8, mut sec)
+    }
+
+    out
+}
+
+/// Resolve and encode a `Module` AST into canonical WebAssembly binary bytes.
+pub fn encode_module(module: Module) -> Vec<u8> fails { WatError } {
+    let m: Module = module.clone()
+    resolve_module(mut m)?
+    encode_resolved(m)?
+}

@@ -1,0 +1,96 @@
+/// Public facade for `wat`: WebAssembly Text Format (`.wat`) parsing, format detection,
+/// AST inspection, name resolution, and `.wasm` binary assembly.
+namespace wat
+
+/// Result of inspecting raw bytes to classify them as WAT text, Wasm binary, or unknown.
+@derive(Copy, Eq, Show)
+pub enum Detect {
+    WasmText,
+    WasmBinary,
+    Unknown,
+}
+
+/// Return `true` if `d` indicates either WebAssembly text or binary format.
+pub fn Detect.is_wasm(d: Detect) -> bool {
+    match d {
+        .WasmText => true,
+        .WasmBinary => true,
+        .Unknown => false,
+    }
+}
+
+/// Check whether `bytes` begins with the 4-byte WebAssembly binary magic `\0asm`.
+@inline
+priv fn starts_with_wasm_magic(bytes: [u8]) -> bool {
+    bytes.len >= 4u64
+        && bytes[0u64] == 0x00u8
+        && bytes[1u64] == 0x61u8
+        && bytes[2u64] == 0x73u8
+        && bytes[3u64] == 0x6Du8
+}
+
+/// Quickly classify `bytes` as `WasmBinary`, `WasmText`, or `Unknown` (matching `wat::Detect`).
+pub fn detect(bytes: [u8]) -> Detect {
+    if starts_with_wasm_magic(bytes) {
+        return .WasmBinary
+    }
+    let valid_utf8: bool = try {
+        std.bytes.validate_utf8(bytes)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if !valid_utf8 {
+        return .Unknown
+    }
+    let toks: Vec<Token> = try { lex_tokens(bytes, DEFAULT_MAX_DEPTH)? } catch {
+        WatError { .. } => return .Unknown
+    }
+    if !toks.is_empty() && toks[0u64].kind == .LParen {
+        .WasmText
+    } else {
+        .Unknown
+    }
+}
+
+/// Parse an in-memory `.wat` string into an unresolved `Module` AST (with `DEFAULT_MAX_DEPTH`).
+pub fn parse_module(wat_src: str) -> Module fails { WatError } {
+    parse_wat_bytes(wat_src, DEFAULT_MAX_DEPTH)?
+}
+
+/// Parse an in-memory `.wat` string into an unresolved `Module` AST with a custom `max_depth`.
+pub fn parse_module_with_max_depth(wat_src: str, max_depth: u64) -> Module fails { WatError } {
+    parse_wat_bytes(wat_src, max_depth)?
+}
+
+/// Parse an in-memory `.wat` string and assemble it into canonical WebAssembly `.wasm` bytes.
+pub fn parse_str(wat_src: str) -> Vec<u8> fails { WatError } {
+    parse_str_with_max_depth(wat_src, DEFAULT_MAX_DEPTH)?
+}
+
+/// Parse an in-memory `.wat` string with a custom `max_depth` and assemble it into `.wasm` bytes.
+pub fn parse_str_with_max_depth(wat_src: str, max_depth: u64) -> Vec<u8> fails { WatError } {
+    let m: Module = parse_wat_bytes(wat_src, max_depth)?
+    try { resolve_module(mut m)? } catch {
+        WatError { byte_offset, kind, message, .. } => {
+            fail make_error(wat_src, byte_offset, kind, message)
+        }
+    }
+    try { encode_resolved(m)? } catch {
+        WatError { byte_offset, kind, message, .. } => {
+            fail make_error(wat_src, byte_offset, kind, message)
+        }
+    }
+}
+
+/// Parse in-memory bytes as either a binary `.wasm` module (passed through verbatim when
+/// starting with `\0asm`) or a UTF-8 `.wat` text module assembled to `.wasm` bytes.
+pub fn parse_bytes(wat_or_wasm: [u8]) -> Vec<u8> fails { WatError } {
+    if starts_with_wasm_magic(wat_or_wasm) {
+        return wat_or_wasm.to_vec()
+    }
+    let valid: str = try { std.text.from_utf8_slice(wat_or_wasm)? } catch {
+        std.Malformed { at } => fail make_error(wat_or_wasm, at, .InvalidUtf8, "input bytes are not valid UTF-8")
+    }
+    parse_str(valid)?
+}

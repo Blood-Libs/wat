@@ -1,0 +1,547 @@
+/// Comprehensive end-to-end tests for `wat` parsing, folded desugaring, name resolution,
+/// and exact byte-for-byte WebAssembly 1.0/2.0 binary encoding.
+namespace wat
+
+priv fn parse_err(s: str) -> WatError {
+    try {
+        let _ = parse_str(s)?
+        WatError { line: 0u64, col: 0u64, byte_offset: 0u64, kind: .InvalidModule, message: "unexpected ok" }
+    } catch {
+        e => e
+    }
+}
+
+test "empty module, named module, binary module, passthrough, and detect" {
+    let magic: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    assert parse_str("(module)")? == magic
+    assert parse_str(r#"(module $demo)"#)? == magic
+    assert parse_str(";; comment\n(; nested (; ;) ;)\n(module)")? == magic
+    assert parse_str(r#"(module binary "\00asm" "\01\00\00\00")"#)? == magic
+
+    // parse_bytes passthrough on \0asm prefix and WAT bytes
+    assert parse_bytes(magic.view_of())? == magic
+    let custom_wasm: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8]
+    assert parse_bytes(custom_wasm.view_of())? == custom_wasm
+    assert parse_bytes("(module)")? == magic
+
+    // Invalid UTF-8 rejected by parse_bytes
+    let bad_utf8: Vec<u8> = [0xFFu8]
+    let r_bad: Result<Vec<u8>, WatError> = try parse_bytes(bad_utf8.view_of())
+    assert r_bad.is_err()
+
+    // Detect parity with wat::Detect
+    assert detect(magic.view_of()) == .WasmBinary
+    assert detect(magic.view_of()).is_wasm()
+    assert detect(";; hi\n(; c ;)\n(module)") == .WasmText
+    assert detect(";; hi\n(; c ;)\n(module)").is_wasm()
+    assert detect("module") == .Unknown
+    assert !detect("module").is_wasm()
+    assert detect(bad_utf8.view_of()) == .Unknown
+}
+
+test "abbreviated module without outer (module ...) matches full module" {
+    let full: Vec<u8> = parse_str(r#"(module (func (export "id") (param $x i32) (result i32) local.get $x))"#)?
+    let abbr: Vec<u8> = parse_str(r#"(func (export "id") (param $x i32) (result i32) local.get $x)"#)?
+    assert full == abbr
+}
+
+test "add function flat and folded produce exact canonical Wasm binary" {
+    let flat_wat: str = r#"
+        (module
+            (func (export "add") (param $a i32) (param $b i32) (result i32)
+                local.get $a
+                local.get $b
+                i32.add
+            )
+        )
+    "#
+    let folded_wat: str = r#"
+        (module
+            (func (export "add") (param $a i32) (param $b i32) (result i32)
+                (i32.add (local.get $a) (local.get $b))
+            )
+        )
+    "#
+    let bin_flat: Vec<u8> = parse_str(flat_wat)?
+    let bin_folded: Vec<u8> = parse_str(folded_wat)?
+    assert bin_flat == bin_folded
+
+    let expected: Vec<u8> = [
+        // Header: \0asm v1
+        0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        // Section 1 (Type): len=7, count=1, func(i32, i32) -> (i32)
+        0x01u8, 0x07u8, 0x01u8, 0x60u8, 0x02u8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8,
+        // Section 3 (Function): len=2, count=1, type_idx=0
+        0x03u8, 0x02u8, 0x01u8, 0x00u8,
+        // Section 7 (Export): len=7, count=1, "add", func=0x00, idx=0
+        0x07u8, 0x07u8, 0x01u8, 0x03u8, 0x61u8, 0x64u8, 0x64u8, 0x00u8, 0x00u8,
+        // Section 10 (Code): len=9, count=1, body_len=7, locals=0, local.get 0, local.get 1, i32.add, end
+        0x0Au8, 0x09u8, 0x01u8, 0x07u8, 0x00u8, 0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x6Au8, 0x0Bu8,
+    ]
+    assert bin_folded == expected
+}
+
+test "folded if/else/then, loop, block, lexical labels, and br_table" {
+    let fib_folded: str = r#"
+        (module
+            (func $fib (export "fib") (param $n i32) (result i32)
+                (if (result i32) (i32.lt_s (local.get $n) (i32.const 2))
+                    (then (local.get $n))
+                    (else
+                        (i32.add
+                            (call $fib (i32.sub (local.get $n) (i32.const 1)))
+                            (call $fib (i32.sub (local.get $n) (i32.const 2)))
+                        )
+                    )
+                )
+            )
+        )
+    "#
+    let fib_flat: str = r#"
+        (module
+            (func $fib (export "fib") (param $n i32) (result i32)
+                local.get $n
+                i32.const 2
+                i32.lt_s
+                if (result i32)
+                    local.get $n
+                else
+                    local.get $n
+                    i32.const 1
+                    i32.sub
+                    call $fib
+                    local.get $n
+                    i32.const 2
+                    i32.sub
+                    call $fib
+                    i32.add
+                end
+            )
+        )
+    "#
+    assert parse_str(fib_folded)? == parse_str(fib_flat)?
+
+    // Iterative factorial with named block/loop labels and local.tee
+    let fact_folded: str = r#"
+        (module
+            (func (export "fact") (param $n i32) (result i32)
+                (local $acc i32)
+                (local.set $acc (i32.const 1))
+                (block $done
+                    (loop $next
+                        (br_if $done (i32.le_s (local.get $n) (i32.const 1)))
+                        (local.set $acc (i32.mul (local.get $acc) (local.get $n)))
+                        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+                        (br $next)
+                    )
+                )
+                (local.get $acc)
+            )
+        )
+    "#
+    let fact_flat: str = r#"
+        (module
+            (func (export "fact") (param $n i32) (result i32)
+                (local $acc i32)
+                i32.const 1
+                local.set $acc
+                block $done
+                    loop $next
+                        local.get $n
+                        i32.const 1
+                        i32.le_s
+                        br_if $done
+                        local.get $acc
+                        local.get $n
+                        i32.mul
+                        local.set $acc
+                        local.get $n
+                        i32.const 1
+                        i32.sub
+                        local.set $n
+                        br $next
+                    end $next
+                end $done
+                local.get $acc
+            )
+        )
+    "#
+    assert parse_str(fact_folded)? == parse_str(fact_flat)?
+
+    // Lexical label shadowing + br_table
+    let shadow_wat: str = r#"
+        (module
+            (func (param $x i32) (result i32)
+                (block $outer (result i32)
+                    (block $inner (result i32)
+                        (block $outer
+                            (br_table $outer $inner 2 (local.get $x))
+                        )
+                        (i32.const 10)
+                    )
+                )
+            )
+        )
+    "#
+    let shadow_num: str = r#"
+        (module
+            (func (param i32) (result i32)
+                block (result i32)
+                    block (result i32)
+                        block
+                            local.get 0
+                            br_table 0 1 2
+                        end
+                        i32.const 10
+                    end
+                end
+            )
+        )
+    "#
+    assert parse_str(shadow_wat)? == parse_str(shadow_num)?
+}
+
+test "inline imports, exports, type deduplication, and import index ordering" {
+    let inline_wat: str = r#"
+        (module
+            (type $binop (func (param i32 i32) (result i32)))
+            (func $imp (export "reexp") (import "env" "f") (param i32 i32) (result i32))
+            (func $main (export "main") (param $a i32) (param $b i32) (result i32)
+                (call $imp (local.get $a) (local.get $b))
+            )
+        )
+    "#
+    let explicit_wat: str = r#"
+        (module
+            (type (func (param i32 i32) (result i32)))
+            (import "env" "f" (func (type 0)))
+            (func (type 0)
+                local.get 0
+                local.get 1
+                call 0
+            )
+            (export "reexp" (func 0))
+            (export "main" (func 1))
+        )
+    "#
+    assert parse_str(inline_wat)? == parse_str(explicit_wat)?
+
+    // Multi-value block synthesizes type and encodes s33 index; single-result block does not
+    let mv_wat: str = r#"
+        (module
+            (func (result i32 i64)
+                (block (result i32 i64)
+                    (i32.const 7)
+                    (i64.const 9)
+                )
+            )
+        )
+    "#
+    let mv_bin: Vec<u8> = parse_str(mv_wat)?
+    // Type section should have only 1 type () -> (i32, i64) deduplicated across func and block
+    assert mv_bin[8u64] == 0x01u8
+    assert mv_bin[10u64] == 0x01u8
+}
+
+test "memory, inline data, load/store memargs, multi-memory, and DataCount section" {
+    let mem_wat: str = r#"
+        (module
+            (memory $m (export "mem") (data "hi\00\ff"))
+            (data $d "abc")
+            (func (export "rw") (param $p i32) (result i32)
+                (i32.store offset=4 align=2 (local.get $p) (i32.const 99))
+                (memory.init $d (i32.const 16) (i32.const 0) (i32.const 3))
+                (data.drop $d)
+                (memory.copy (i32.const 32) (i32.const 16) (i32.const 3))
+                (memory.fill (i32.const 64) (i32.const 0) (i32.const 8))
+                (drop (memory.grow (i32.const 1)))
+                (i32.add (memory.size) (i32.load8_u offset=4 (local.get $p)))
+            )
+        )
+    "#
+    let bin: Vec<u8> = parse_str(mem_wat)?
+
+    // Verify canonical section ordering including DataCount (12) immediately before Code (10)
+    let pos: u64 = 8u64
+    let seen_secs: Vec<u8> = []
+    while pos < bin.len() {
+        let sec_id: u8 = bin[pos]
+        seen_secs.push(sec_id)
+        pos += 1u64
+        let sz: u64 = 0u64
+        let shift: u64 = 0u64
+        while true {
+            let b: u8 = bin[pos]
+            pos += 1u64
+            sz |= (b & 0x7Fu8).to_u64() << shift
+            if (b & 0x80u8) == 0u8 { break }
+            shift += 7u64
+        }
+        pos += sz
+    }
+    assert pos == bin.len()
+    // Type(1), Function(3), Memory(5), Export(7), DataCount(12), Code(10), Data(11)
+    assert seen_secs == [1u8, 3u8, 5u8, 7u8, 12u8, 10u8, 11u8]
+
+    // Multi-memory load encodes align_log2 | 64 followed by memory index
+    let mm_wat: str = r#"
+        (module
+            (memory $m0 1)
+            (memory $m1 1)
+            (func (result i32)
+                (i32.load $m1 offset=8 align=4 (i32.const 0))
+            )
+        )
+    "#
+    let mm_bin: Vec<u8> = parse_str(mm_wat)?
+    let n: u64 = mm_bin.len()
+    assert mm_bin[n - 7u64] == 0x41u8
+    assert mm_bin[n - 6u64] == 0x00u8
+    assert mm_bin[n - 5u64] == 0x28u8
+    assert mm_bin[n - 4u64] == 0x42u8
+    assert mm_bin[n - 3u64] == 0x01u8
+    assert mm_bin[n - 2u64] == 0x08u8
+    assert mm_bin[n - 1u64] == 0x0Bu8
+}
+
+test "tables, active/passive/declarative elem, call_indirect, globals, start, and refs" {
+    let wat_src: str = r#"
+        (module
+            (type $i2i (func (param i32) (result i32)))
+            (global $g (export "g") (mut i32) (i32.const 42))
+            (table $t (export "tbl") funcref (elem $inc $dec))
+            (elem $p func $inc)
+            (elem declare func $dec)
+            (func $inc (type $i2i)
+                (i32.add (local.get 0) (i32.const 1))
+            )
+            (func $dec (type $i2i)
+                (i32.sub (local.get 0) (i32.const 1))
+            )
+            (func $init
+                (global.set $g (i32.const 100))
+                (table.init $t $p (i32.const 0) (i32.const 0) (i32.const 1))
+                (elem.drop $p)
+                (table.copy $t $t (i32.const 0) (i32.const 1) (i32.const 1))
+                (table.fill $t (i32.const 0) (ref.null func) (i32.const 1))
+                (drop (table.grow $t (ref.func $inc) (i32.const 1)))
+                (drop (table.size $t))
+                (table.set $t (i32.const 0) (table.get $t (i32.const 0)))
+                (drop (ref.is_null (ref.null extern)))
+                (drop (select (result funcref) (ref.null func) (ref.func $dec) (i32.const 1)))
+                (drop (call_indirect $t (type $i2i) (global.get $g) (i32.const 0)))
+            )
+            (start $init)
+        )
+    "#
+    let bin: Vec<u8> = parse_str(wat_src)?
+    let pos: u64 = 8u64
+    let secs: Vec<u8> = []
+    while pos < bin.len() {
+        secs.push(bin[pos])
+        pos += 1u64
+        let sz: u64 = 0u64
+        let sh: u64 = 0u64
+        while true {
+            let b: u8 = bin[pos]
+            pos += 1u64
+            sz |= (b & 0x7Fu8).to_u64() << sh
+            if (b & 0x80u8) == 0u8 { break }
+            sh += 7u64
+        }
+        pos += sz
+    }
+    assert pos == bin.len()
+    assert secs == [1u8, 3u8, 4u8, 6u8, 7u8, 8u8, 9u8, 10u8]
+}
+
+test "all numeric, conversion, sign-extension, trunc-sat opcodes and RLE locals" {
+    let wat_src: str = r#"
+        (module
+            (func (local i32 i32 i64 f32 f32 f32)
+                i32.const 1 i32.clz i32.ctz i32.popcnt
+                i32.const 2 i32.add i32.const 3 i32.sub i32.const 4 i32.mul
+                i32.const 5 i32.div_s i32.const 6 i32.div_u i32.const 7 i32.rem_s i32.const 8 i32.rem_u
+                i32.const 9 i32.and i32.const 10 i32.or i32.const 11 i32.xor
+                i32.const 1 i32.shl i32.const 1 i32.shr_s i32.const 1 i32.shr_u i32.const 1 i32.rotl i32.const 1 i32.rotr
+                i32.extend8_s i32.extend16_s
+                i32.eqz
+                i32.const 0 i32.eq i32.const 0 i32.ne i32.const 0 i32.lt_s i32.const 0 i32.lt_u
+                i32.const 0 i32.gt_s i32.const 0 i32.gt_u i32.const 0 i32.le_s i32.const 0 i32.le_u
+                i32.const 0 i32.ge_s i32.const 0 i32.ge_u
+                i64.extend_i32_s i64.clz i64.ctz i64.popcnt i64.extend8_s i64.extend16_s i64.extend32_s
+                f32.convert_i64_u f32.abs f32.neg f32.ceil f32.floor f32.trunc f32.nearest f32.sqrt
+                f32.const 0x1.8p+2 f32.min f32.const nan:0x1 f32.max f32.const -inf f32.copysign
+                f64.promote_f32 f64.abs f64.neg f64.ceil f64.floor f64.trunc f64.nearest f64.sqrt
+                f64.const nan:canonical f64.add f64.const nan:arithmetic f64.sub
+                i32.trunc_sat_f64_s
+                i64.extend_i32_u
+                f64.reinterpret_i64
+                i64.trunc_sat_f64_u
+                i32.wrap_i64
+                f32.reinterpret_i32
+                i32.trunc_sat_f32_s
+                drop
+                nop
+                return
+                unreachable
+            )
+        )
+    "#
+    let bin: Vec<u8> = parse_str(wat_src)?
+    let pos: u64 = 8u64
+    let found_code: bool = false
+    while pos < bin.len() {
+        let sec_id: u8 = bin[pos]
+        pos += 1u64
+        let sz: u64 = 0u64
+        let sh: u64 = 0u64
+        while true {
+            let b: u8 = bin[pos]
+            pos += 1u64
+            sz |= (b & 0x7Fu8).to_u64() << sh
+            if (b & 0x80u8) == 0u8 { break }
+            sh += 7u64
+        }
+        if sec_id == 10u8 {
+            found_code = true
+            assert bin[pos] == 1u8
+            let p: u64 = pos + 1u64
+            while (bin[p] & 0x80u8) != 0u8 {
+                p += 1u64
+            }
+            p += 1u64
+            assert bin[p] == 3u8
+            assert bin[p + 1u64] == 2u8 && bin[p + 2u64] == 0x7Fu8
+            assert bin[p + 3u64] == 1u8 && bin[p + 4u64] == 0x7Eu8
+            assert bin[p + 5u64] == 3u8 && bin[p + 6u64] == 0x7Du8
+        }
+        pos += sz
+    }
+    assert found_code
+}
+
+test "error diagnostics report accurate line, col, and kind across all failure modes" {
+    assert parse_err("").kind == .InvalidModule
+    assert parse_err("module").kind == .UnexpectedToken
+    assert parse_err("()").kind == .UnexpectedToken
+    assert parse_err("(module) extra").kind == .UnexpectedToken
+
+    // Unknown identifiers in func, local, label, global
+    let e_fn: WatError = parse_err("(module\n  (func\n    call $$missing))")
+    assert e_fn.kind == .UnknownIdentifier
+    assert e_fn.line == 3u64
+
+    assert parse_err(r#"(module (func local.get $nope))"#).kind == .UnknownIdentifier
+    assert parse_err(r#"(module (func br $nolabel))"#).kind == .UnknownIdentifier
+    assert parse_err(r#"(module (func global.get $noglob))"#).kind == .UnknownIdentifier
+
+    // Duplicate identifiers
+    assert parse_err(r#"(module (func $a) (func $a))"#).kind == .DuplicateIdentifier
+    assert parse_err(r#"(module (func (param $x i32) (local $x i32)))"#).kind == .DuplicateIdentifier
+    assert parse_err(r#"(module (type $t (func)) (type $t (func)))"#).kind == .DuplicateIdentifier
+
+    // Upstream inline1.wat: call_indirect inline type mismatch
+    let inline1: str = r#"
+        (type $sig (func))
+        (table 0 funcref)
+        (func (result i32)
+            (call_indirect (type $sig) (result i32) (i32.const 0)))
+    "#
+    assert parse_err(inline1).kind == .TypeMismatch
+
+    // Import after definition
+    assert parse_err(r#"(module (func) (import "e" "f" (func)))"#).kind == .ImportAfterDefinition
+
+    // Label mismatches & unclosed blocks
+    assert parse_err(r#"(module (func block $a end $b))"#).kind == .LabelMismatch
+    assert parse_err("(module (func block))").kind == .LabelMismatch
+    assert parse_err("(module (func end))").kind == .LabelMismatch
+    assert parse_err("(module (func (if (i32.const 1))))").kind == .UnexpectedToken
+
+    // Invalid alignment
+    assert parse_err("(module (memory 1) (func (drop (i32.load align=3 (i32.const 0)))))").kind == .InvalidAlignment
+    assert parse_err("(module (memory 1) (func (drop (i32.load align=0 (i32.const 0)))))").kind == .InvalidAlignment
+
+    // Max depth guard on deeply nested S-expressions
+    let deep: str = "(module (func "
+    for _ in 0..140u64 {
+        deep.push("(i32.eqz ")
+    }
+    deep.push("(i32.const 0)")
+    for _ in 0..140u64 {
+        deep.push(")")
+    }
+    deep.push("))")
+    assert parse_err(deep).kind == .MaxDepthExceeded
+}
+
+test "parse_module exposes inspectable AST and encode_module compiles it" {
+    let src: str = r#"(module $ast_demo (func $f (export "f") (result i32) (i32.const 7)))"#
+    let m: Module = parse_module(src)?
+    assert m.id == .Some("ast_demo")
+    let bin1: Vec<u8> = encode_module(m)?
+    let bin2: Vec<u8> = parse_str(src)?
+    assert bin1 == bin2
+}
+
+test "s33 blocktype encoding at type index 64 avoids colliding with empty 0x40" {
+    let src: str = "(module\n"
+    for _ in 0..64u64 {
+        src.push("  (type (func))\n")
+    }
+    src.push("  (type (func (param i32) (result i32)))\n")
+    src.push("  (func (param i32) (result i32)\n")
+    src.push("    local.get 0\n")
+    src.push("    block (type 64)\n")
+    src.push("    end)\n")
+    src.push(")")
+    let bin: Vec<u8> = parse_str(src)?
+    // Function body ends with: local.get 0 (0x20 0x00), block (0x02), s33(64) (0xC0 0x00), end (0x0B), end (0x0B)
+    let n: u64 = bin.len()
+    assert bin[n - 7u64] == 0x20u8
+    assert bin[n - 6u64] == 0x00u8
+    assert bin[n - 5u64] == 0x02u8
+    assert bin[n - 4u64] == 0xC0u8
+    assert bin[n - 3u64] == 0x00u8
+    assert bin[n - 2u64] == 0x0Bu8
+    assert bin[n - 1u64] == 0x0Bu8
+}
+
+test "inline imports for table, memory, global, passive data, elem exprs, and -0 floats" {
+    let src: str = r#"
+        (module
+            (table $t (export "et") (import "env" "t") 1 4 funcref)
+            (memory $m (export "em") (import "env" "m") 1 2)
+            (global $g (export "eg") (import "env" "g") (mut i32))
+            (memory $m2 i64 1 2)
+            (data)
+            (data (memory $m2) (offset (i64.const 16)) "ok")
+            (elem externref (ref.null extern) (item (ref.null extern)))
+            (func (result f64)
+                (drop (f32.const -0))
+                (f64.const -0)
+            )
+        )
+    "#
+    let bin: Vec<u8> = parse_str(src)?
+    // Verify the final function body contains f32.const -0.0 (0x43 00 00 00 80) and f64.const -0.0 (0x44 00..00 80)
+    let found_neg_zero: bool = false
+    let i: u64 = 0u64
+    while i + 15u64 < bin.len() {
+        if bin[i] == 0x43u8
+            && bin[i + 1u64] == 0x00u8
+            && bin[i + 2u64] == 0x00u8
+            && bin[i + 3u64] == 0x00u8
+            && bin[i + 4u64] == 0x80u8
+            && bin[i + 5u64] == 0x1Au8
+            && bin[i + 6u64] == 0x44u8
+            && bin[i + 14u64] == 0x80u8
+        {
+            found_neg_zero = true
+            break
+        }
+        i += 1u64
+    }
+    assert found_neg_zero
+}

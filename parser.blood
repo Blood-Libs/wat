@@ -1,0 +1,1143 @@
+/// WebAssembly Text Format (`.wat`) parser and iterative folded S-expression desugarer.
+namespace wat
+
+/// Stateful token cursor over a lexed WAT source buffer.
+priv struct Parser {
+    priv src: Vec<u8>,
+    priv tokens: Vec<Token>,
+    priv pos: u64,
+    priv max_depth: u64,
+    priv depth: u64,
+}
+
+priv fn Parser.new(src_slice: [u8], move tokens: Vec<Token>, max_depth: u64) -> Parser {
+    Parser {
+        src: src_slice.to_vec(),
+        tokens,
+        pos: 0u64,
+        max_depth,
+        depth: 0u64,
+    }
+}
+
+priv fn Parser.peek(p: Parser, ahead: u64) -> Token {
+    let idx: u64 = p.pos + ahead
+    if idx < p.tokens.len() {
+        p.tokens[idx]
+    } else {
+        p.tokens[p.tokens.len() - 1u64]
+    }
+}
+
+priv fn Parser.cur(p: Parser) -> Token {
+    p.peek(0u64)
+}
+
+priv fn Parser.bump(mut p: Parser) -> Token {
+    let tok: Token = p.cur()
+    if p.pos + 1u64 < p.tokens.len() {
+        p.pos += 1u64
+    }
+    tok
+}
+
+priv fn Parser.err(p: Parser, tok: Token, kind: WatErrorKind, msg: str) -> WatError {
+    make_error(p.src.view_of(), tok.start, kind, msg)
+}
+
+priv fn Parser.tok_eq_kw(p: Parser, tok: Token, kw: str) -> bool {
+    tok.kind == .Keyword && slice_eq(p.src.view_of(), tok.start, tok.end, kw)
+}
+
+priv fn Parser.peek_kw(p: Parser, ahead: u64, kw: str) -> bool {
+    p.tok_eq_kw(p.peek(ahead), kw)
+}
+
+priv fn Parser.peek_lparen_kw(p: Parser, kw: str) -> bool {
+    p.peek(0u64).kind == .LParen && p.peek_kw(1u64, kw)
+}
+
+priv fn Parser.expect_lparen(mut p: Parser) -> Token fails { WatError } {
+    let tok: Token = p.cur()
+    if tok.kind != .LParen {
+        fail p.err(tok, .UnexpectedToken, "expected `(`")
+    }
+    p.depth += 1u64
+    if p.depth > p.max_depth {
+        fail p.err(tok, .MaxDepthExceeded, "S-expression nesting exceeds max depth")
+    }
+    p.bump()
+}
+
+priv fn Parser.expect_rparen(mut p: Parser) -> Token fails { WatError } {
+    let tok: Token = p.cur()
+    if tok.kind != .RParen {
+        fail p.err(tok, .UnexpectedToken, "expected `)`")
+    }
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+    p.bump()
+}
+
+priv fn Parser.expect_kw(mut p: Parser, kw: str) -> Token fails { WatError } {
+    let tok: Token = p.cur()
+    if !p.tok_eq_kw(tok, kw) {
+        fail p.err(tok, .UnexpectedToken, "expected keyword `$kw`")
+    }
+    p.bump()
+}
+
+priv fn Parser.parse_opt_id(mut p: Parser) -> (Option<str>, u64) fails { WatError } {
+    let tok: Token = p.cur()
+    if tok.kind == .Id {
+        let _ = p.bump()
+        let name: str = decode_id(p.src.view_of(), tok)?
+        (.Some(name), tok.start)
+    } else {
+        (.None, tok.start)
+    }
+}
+
+priv fn Parser.parse_utf8_str(mut p: Parser) -> str fails { WatError } {
+    let tok: Token = p.cur()
+    if tok.kind != .String {
+        fail p.err(tok, .UnexpectedToken, "expected string literal")
+    }
+    let _ = p.bump()
+    decode_utf8_string(p.src.view_of(), tok)?
+}
+
+priv fn Parser.parse_bytes_str(mut p: Parser) -> Vec<u8> fails { WatError } {
+    let tok: Token = p.cur()
+    if tok.kind != .String {
+        fail p.err(tok, .UnexpectedToken, "expected byte string literal")
+    }
+    let _ = p.bump()
+    decode_string_bytes(p.src.view_of(), tok)?
+}
+
+priv fn Parser.peek_is_index(p: Parser, ahead: u64) -> bool {
+    let tok: Token = p.peek(ahead)
+    if tok.kind == .Id {
+        true
+    } else if tok.kind == .Integer {
+        let b: u8 = p.src[tok.start]
+        b != 43u8 && b != 45u8
+    } else {
+        false
+    }
+}
+
+priv fn Parser.parse_index(mut p: Parser) -> Index fails { WatError } {
+    let tok: Token = p.cur()
+    if tok.kind == .Id {
+        let _ = p.bump()
+        let name: str = decode_id(p.src.view_of(), tok)?
+        .Id { name, offset: tok.start }
+    } else if tok.kind == .Integer {
+        let _ = p.bump()
+        let n: u32 = parse_u32_tok(p.src.view_of(), tok)?
+        .Num(n)
+    } else {
+        fail p.err(tok, .UnexpectedToken, "expected index or `$$id`")
+    }
+}
+
+priv fn Parser.parse_opt_index(mut p: Parser) -> Option<Index> fails { WatError } {
+    if p.peek_is_index(0u64) {
+        .Some(p.parse_index()?)
+    } else {
+        .None
+    }
+}
+
+priv fn Parser.peek_reftype(p: Parser, ahead: u64) -> bool {
+    p.peek_kw(ahead, "funcref") || p.peek_kw(ahead, "externref")
+}
+
+priv fn Parser.parse_reftype(mut p: Parser) -> RefType fails { WatError } {
+    let tok: Token = p.cur()
+    if p.tok_eq_kw(tok, "funcref") {
+        let _ = p.bump()
+        .FuncRef
+    } else if p.tok_eq_kw(tok, "externref") {
+        let _ = p.bump()
+        .ExternRef
+    } else {
+        fail p.err(tok, .UnexpectedToken, "expected reference type (`funcref` or `externref`)")
+    }
+}
+
+priv fn Parser.parse_valtype(mut p: Parser) -> ValType fails { WatError } {
+    let tok: Token = p.cur()
+    if tok.kind != .Keyword {
+        fail p.err(tok, .UnexpectedToken, "expected value type")
+    }
+    let src: [u8] = p.src.view_of()
+    if slice_eq(src, tok.start, tok.end, "i32") {
+        let _ = p.bump()
+        .I32
+    } else if slice_eq(src, tok.start, tok.end, "i64") {
+        let _ = p.bump()
+        .I64
+    } else if slice_eq(src, tok.start, tok.end, "f32") {
+        let _ = p.bump()
+        .F32
+    } else if slice_eq(src, tok.start, tok.end, "f64") {
+        let _ = p.bump()
+        .F64
+    } else if slice_eq(src, tok.start, tok.end, "funcref") {
+        let _ = p.bump()
+        .FuncRef
+    } else if slice_eq(src, tok.start, tok.end, "externref") {
+        let _ = p.bump()
+        .ExternRef
+    } else {
+        fail p.err(tok, .UnexpectedToken, "unknown value type")
+    }
+}
+
+priv fn Parser.parse_heaptype(mut p: Parser) -> HeapType fails { WatError } {
+    let tok: Token = p.cur()
+    if p.tok_eq_kw(tok, "func") {
+        let _ = p.bump()
+        .Func
+    } else if p.tok_eq_kw(tok, "extern") {
+        let _ = p.bump()
+        .Extern
+    } else {
+        fail p.err(tok, .UnexpectedToken, "expected heap type (`func` or `extern`)")
+    }
+}
+
+priv fn Parser.parse_limits(mut p: Parser, allow_shared: bool) -> Limits fails { WatError } {
+    let is64: bool = false
+    if p.peek_kw(0u64, "i32") {
+        let _ = p.bump()
+    } else if p.peek_kw(0u64, "i64") {
+        let _ = p.bump()
+        is64 = true
+    }
+    let min_tok: Token = p.cur()
+    let min_val: u64 = if is64 {
+        let _ = p.bump()
+        parse_u64_tok(p.src.view_of(), min_tok)?
+    } else {
+        let _ = p.bump()
+        parse_u32_tok(p.src.view_of(), min_tok)?.to_u64()
+    }
+    let max_val: Option<u64> = .None
+    if p.cur().kind == .Integer {
+        let max_tok: Token = p.bump()
+        let mv: u64 = if is64 {
+            parse_u64_tok(p.src.view_of(), max_tok)?
+        } else {
+            parse_u32_tok(p.src.view_of(), max_tok)?.to_u64()
+        }
+        max_val = .Some(mv)
+    }
+    let shared: bool = false
+    if allow_shared && p.peek_kw(0u64, "shared") {
+        let _ = p.bump()
+        shared = true
+    }
+    Limits { min: min_val, max: max_val, shared, is64 }
+}
+
+priv fn Parser.parse_tabletype(mut p: Parser) -> TableType fails { WatError } {
+    let limits: Limits = p.parse_limits(false)?
+    let elem: RefType = p.parse_reftype()?
+    TableType { limits, elem }
+}
+
+priv fn Parser.parse_memtype(mut p: Parser) -> MemoryType fails { WatError } {
+    let limits: Limits = p.parse_limits(true)?
+    MemoryType { limits }
+}
+
+priv fn Parser.parse_globaltype(mut p: Parser) -> GlobalType fails { WatError } {
+    if p.peek_lparen_kw("mut") {
+        let _ = p.expect_lparen()?
+        let _ = p.expect_kw("mut")?
+        let ty: ValType = p.parse_valtype()?
+        let _ = p.expect_rparen()?
+        GlobalType { ty, mutable: true }
+    } else {
+        let ty: ValType = p.parse_valtype()?
+        GlobalType { ty, mutable: false }
+    }
+}
+
+priv fn Parser.parse_inline_exports(mut p: Parser) -> Vec<str> fails { WatError } {
+    let exports: Vec<str> = []
+    while p.peek_lparen_kw("export") {
+        let _ = p.expect_lparen()?
+        let _ = p.expect_kw("export")?
+        let name: str = p.parse_utf8_str()?
+        let _ = p.expect_rparen()?
+        exports.push(move name)
+    }
+    exports
+}
+
+priv fn Parser.parse_opt_inline_import(mut p: Parser) -> Option<(str, str)> fails { WatError } {
+    if p.peek_lparen_kw("import") {
+        let _ = p.expect_lparen()?
+        let _ = p.expect_kw("import")?
+        let module: str = p.parse_utf8_str()?
+        let name: str = p.parse_utf8_str()?
+        let _ = p.expect_rparen()?
+        .Some((module, name))
+    } else {
+        .None
+    }
+}
+
+priv fn Parser.parse_params_results(mut p: Parser, allow_names: bool) -> (Vec<Param>, Vec<ValType>, bool) fails { WatError } {
+    let params: Vec<Param> = []
+    let results: Vec<ValType> = []
+    let saw_any: bool = false
+
+    while p.peek_lparen_kw("param") {
+        saw_any = true
+        let _ = p.expect_lparen()?
+        let _ = p.expect_kw("param")?
+        if p.cur().kind != .RParen {
+            if p.cur().kind == .Id {
+                let id_tok: Token = p.cur()
+                if !allow_names {
+                    fail p.err(id_tok, .UnexpectedToken, "named parameter not allowed here")
+                }
+                let _ = p.bump()
+                let name: str = decode_id(p.src.view_of(), id_tok)?
+                let ty: ValType = p.parse_valtype()?
+                params.push(Param { id: .Some(name), id_offset: id_tok.start, ty })
+            } else {
+                while p.cur().kind != .RParen {
+                    let off: u64 = p.cur().start
+                    let ty: ValType = p.parse_valtype()?
+                    params.push(Param { id: .None, id_offset: off, ty })
+                }
+            }
+        }
+        let _ = p.expect_rparen()?
+    }
+
+    while p.peek_lparen_kw("result") {
+        saw_any = true
+        let _ = p.expect_lparen()?
+        let _ = p.expect_kw("result")?
+        while p.cur().kind != .RParen {
+            let ty: ValType = p.parse_valtype()?
+            results.push(ty)
+        }
+        let _ = p.expect_rparen()?
+    }
+
+    (params, results, saw_any)
+}
+
+priv fn Parser.parse_type_use(mut p: Parser, allow_names: bool) -> TypeUse fails { WatError } {
+    let start_off: u64 = p.cur().start
+    let index: Option<Index> = .None
+    if p.peek_lparen_kw("type") {
+        let _ = p.expect_lparen()?
+        let _ = p.expect_kw("type")?
+        index = .Some(p.parse_index()?)
+        let _ = p.expect_rparen()?
+    }
+    let (params, results, saw_inline) = p.parse_params_results(allow_names)?
+    let inline: Option<FuncType> = if saw_inline {
+        .Some(FuncType { params, results })
+    } else {
+        .None
+    }
+    TypeUse { index, inline, offset: start_off }
+}
+
+priv fn Parser.parse_locals(mut p: Parser) -> Vec<Local> fails { WatError } {
+    let locals: Vec<Local> = []
+    while p.peek_lparen_kw("local") {
+        let _ = p.expect_lparen()?
+        let _ = p.expect_kw("local")?
+        if p.cur().kind != .RParen {
+            if p.cur().kind == .Id {
+                let id_tok: Token = p.bump()
+                let name: str = decode_id(p.src.view_of(), id_tok)?
+                let ty: ValType = p.parse_valtype()?
+                locals.push(Local { id: .Some(name), id_offset: id_tok.start, ty })
+            } else {
+                while p.cur().kind != .RParen {
+                    let off: u64 = p.cur().start
+                    let ty: ValType = p.parse_valtype()?
+                    locals.push(Local { id: .None, id_offset: off, ty })
+                }
+            }
+        }
+        let _ = p.expect_rparen()?
+    }
+    locals
+}
+
+/// Parse optional `[mem_idx] [offset=N] [align=N]` memory argument.
+priv fn Parser.parse_memarg(mut p: Parser, default_align_log2: u32) -> MemArg fails { WatError } {
+    let memory: Index = if p.peek_is_index(0u64) {
+        p.parse_index()?
+    } else {
+        .Num(0u32)
+    }
+
+    let offset: u64 = 0u64
+    let cur_tok: Token = p.cur()
+    if cur_tok.kind == .Keyword && slice_starts_with(p.src.view_of(), cur_tok.start, cur_tok.end, "offset=") {
+        let _ = p.bump()
+        offset = parse_u64_range(p.src.view_of(), cur_tok.start + 7u64, cur_tok.end)?
+    }
+
+    let align_log2: u32 = default_align_log2
+    let align_tok: Token = p.cur()
+    if align_tok.kind == .Keyword && slice_starts_with(p.src.view_of(), align_tok.start, align_tok.end, "align=") {
+        let _ = p.bump()
+        let align_val: u64 = parse_u64_range(p.src.view_of(), align_tok.start + 6u64, align_tok.end)?
+        if align_val == 0u64 || (align_val & (align_val - 1u64)) != 0u64 || align_val > 0x8000_0000u64 {
+            fail p.err(align_tok, .InvalidAlignment, "alignment must be a power of two fitting in u32")
+        }
+        align_log2 = align_val.trailing_zeros().to_u32()
+    }
+
+    MemArg { align_log2, offset, memory }
+}
+
+priv fn Parser.parse_block_type(mut p: Parser) -> BlockType fails { WatError } {
+    let (label, label_offset) = p.parse_opt_id()?
+    let ty: TypeUse = p.parse_type_use(false)?
+    BlockType { label, label_offset, ty }
+}
+
+/// Parse a single plain (unfolded) instruction starting with its opcode keyword.
+priv fn Parser.parse_plain_instr(mut p: Parser) -> Instr fails { WatError } {
+    let tok: Token = p.cur()
+    if tok.kind != .Keyword {
+        fail p.err(tok, .UnexpectedToken, "expected instruction keyword")
+    }
+    let _ = p.bump()
+    let kw_str: str = try { std.text.from_utf8_slice(p.src.view_of()[tok.start..tok.end])? } catch {
+        std.Malformed { .. } => fail p.err(tok, .InvalidUtf8, "invalid UTF-8 in instruction")
+    }
+
+    // Fast path: zero-immediate numeric / conversion / sign-ext / trunc-sat ops
+    if lookup_numeric_op(kw_str) is .Some(num_op) {
+        return .Numeric(num_op)
+    }
+
+    match kw_str {
+        // Control
+        "unreachable" => .Unreachable,
+        "nop" => .Nop,
+        "block" => .Block(p.parse_block_type()?),
+        "loop" => .Loop(p.parse_block_type()?),
+        "if" => .If(p.parse_block_type()?),
+        "else" => {
+            let (label, _) = p.parse_opt_id()?
+            .Else { label, offset: tok.start }
+        }
+        "end" => {
+            let (label, _) = p.parse_opt_id()?
+            .End { label, offset: tok.start }
+        }
+        "br" => .Br(p.parse_index()?),
+        "br_if" => .BrIf(p.parse_index()?),
+        "br_table" => {
+            let targets: Vec<Index> = [p.parse_index()?]
+            while p.peek_is_index(0u64) {
+                targets.push(p.parse_index()?)
+            }
+            let default_target: Index = try { targets.pop()? } catch {
+                NotFound {} => fail p.err(tok, .UnexpectedToken, "br_table requires at least one label")
+            }
+            .BrTable(BrTableArgs { targets, default_target })
+        }
+        "return" => .Return,
+        "call" => .Call(p.parse_index()?),
+        "call_indirect" => {
+            let table: Index = p.parse_opt_index()?.unwrap_or(.Num(0u32))
+            let ty: TypeUse = p.parse_type_use(false)?
+            .CallIndirect(CallIndirectArgs { table, ty })
+        }
+
+        // Parametric
+        "drop" => .Drop,
+        "select" => {
+            if p.peek_lparen_kw("result") {
+                let tys: Vec<ValType> = []
+                while p.peek_lparen_kw("result") {
+                    let _ = p.expect_lparen()?
+                    let _ = p.expect_kw("result")?
+                    while p.cur().kind != .RParen {
+                        tys.push(p.parse_valtype()?)
+                    }
+                    let _ = p.expect_rparen()?
+                }
+                .Select(.Some(tys))
+            } else {
+                .Select(.None)
+            }
+        }
+
+        // Variables
+        "local.get" => .LocalGet(p.parse_index()?),
+        "local.set" => .LocalSet(p.parse_index()?),
+        "local.tee" => .LocalTee(p.parse_index()?),
+        "global.get" => .GlobalGet(p.parse_index()?),
+        "global.set" => .GlobalSet(p.parse_index()?),
+
+        // Tables
+        "table.get" => .TableGet(p.parse_opt_index()?.unwrap_or(.Num(0u32))),
+        "table.set" => .TableSet(p.parse_opt_index()?.unwrap_or(.Num(0u32))),
+        "table.size" => .TableSize(p.parse_opt_index()?.unwrap_or(.Num(0u32))),
+        "table.grow" => .TableGrow(p.parse_opt_index()?.unwrap_or(.Num(0u32))),
+        "table.fill" => .TableFill(p.parse_opt_index()?.unwrap_or(.Num(0u32))),
+        "elem.drop" => .ElemDrop(p.parse_index()?),
+        "table.init" => {
+            if p.peek_is_index(1u64) {
+                let table: Index = p.parse_index()?
+                let elem: Index = p.parse_index()?
+                .TableInit(TableInitArgs { table, elem })
+            } else {
+                let elem: Index = p.parse_index()?
+                .TableInit(TableInitArgs { table: .Num(0u32), elem })
+            }
+        }
+        "table.copy" => {
+            if p.peek_is_index(0u64) {
+                let dst: Index = p.parse_index()?
+                let src_idx: Index = p.parse_index()?
+                .TableCopy(TableCopyArgs { dst, src: src_idx })
+            } else {
+                .TableCopy(TableCopyArgs { dst: .Num(0u32), src: .Num(0u32) })
+            }
+        }
+
+        // Memory loads & stores (natural alignments: 1->0, 2->1, 4->2, 8->3)
+        "i32.load" => .I32Load(p.parse_memarg(2u32)?),
+        "i64.load" => .I64Load(p.parse_memarg(3u32)?),
+        "f32.load" => .F32Load(p.parse_memarg(2u32)?),
+        "f64.load" => .F64Load(p.parse_memarg(3u32)?),
+        "i32.load8_s" => .I32Load8S(p.parse_memarg(0u32)?),
+        "i32.load8_u" => .I32Load8U(p.parse_memarg(0u32)?),
+        "i32.load16_s" => .I32Load16S(p.parse_memarg(1u32)?),
+        "i32.load16_u" => .I32Load16U(p.parse_memarg(1u32)?),
+        "i64.load8_s" => .I64Load8S(p.parse_memarg(0u32)?),
+        "i64.load8_u" => .I64Load8U(p.parse_memarg(0u32)?),
+        "i64.load16_s" => .I64Load16S(p.parse_memarg(1u32)?),
+        "i64.load16_u" => .I64Load16U(p.parse_memarg(1u32)?),
+        "i64.load32_s" => .I64Load32S(p.parse_memarg(2u32)?),
+        "i64.load32_u" => .I64Load32U(p.parse_memarg(2u32)?),
+        "i32.store" => .I32Store(p.parse_memarg(2u32)?),
+        "i64.store" => .I64Store(p.parse_memarg(3u32)?),
+        "f32.store" => .F32Store(p.parse_memarg(2u32)?),
+        "f64.store" => .F64Store(p.parse_memarg(3u32)?),
+        "i32.store8" => .I32Store8(p.parse_memarg(0u32)?),
+        "i32.store16" => .I32Store16(p.parse_memarg(1u32)?),
+        "i64.store8" => .I64Store8(p.parse_memarg(0u32)?),
+        "i64.store16" => .I64Store16(p.parse_memarg(1u32)?),
+        "i64.store32" => .I64Store32(p.parse_memarg(2u32)?),
+
+        // Memory size / grow / bulk
+        "memory.size" => .MemorySize(p.parse_opt_index()?.unwrap_or(.Num(0u32))),
+        "memory.grow" => .MemoryGrow(p.parse_opt_index()?.unwrap_or(.Num(0u32))),
+        "memory.fill" => .MemoryFill(p.parse_opt_index()?.unwrap_or(.Num(0u32))),
+        "data.drop" => .DataDrop(p.parse_index()?),
+        "memory.init" => {
+            if p.peek_is_index(1u64) {
+                let mem: Index = p.parse_index()?
+                let data: Index = p.parse_index()?
+                .MemoryInit(MemoryInitArgs { data, memory: mem })
+            } else {
+                let data: Index = p.parse_index()?
+                .MemoryInit(MemoryInitArgs { data, memory: .Num(0u32) })
+            }
+        }
+        "memory.copy" => {
+            if p.peek_is_index(0u64) {
+                let dst: Index = p.parse_index()?
+                let src_idx: Index = p.parse_index()?
+                .MemoryCopy(MemoryCopyArgs { dst, src: src_idx })
+            } else {
+                .MemoryCopy(MemoryCopyArgs { dst: .Num(0u32), src: .Num(0u32) })
+            }
+        }
+
+        // References
+        "ref.null" => .RefNull(p.parse_heaptype()?),
+        "ref.is_null" => .RefIsNull,
+        "ref.func" => .RefFunc(p.parse_index()?),
+
+        // Constants
+        "i32.const" => {
+            let val_tok: Token = p.bump()
+            .I32Const(parse_i32_tok(p.src.view_of(), val_tok)?)
+        }
+        "i64.const" => {
+            let val_tok: Token = p.bump()
+            .I64Const(parse_i64_tok(p.src.view_of(), val_tok)?)
+        }
+        "f32.const" => {
+            let val_tok: Token = p.bump()
+            .F32Const(parse_f32_bits(p.src.view_of(), val_tok)?)
+        }
+        "f64.const" => {
+            let val_tok: Token = p.bump()
+            .F64Const(parse_f64_bits(p.src.view_of(), val_tok)?)
+        }
+
+        _ => fail p.err(tok, .UnknownInstruction, "unknown WebAssembly instruction `$kw_str`"),
+    }
+}
+
+/// Explicit stack frame for iterative folded S-expression desugaring (avoids call-stack overflow).
+priv enum ExprLevel {
+    EndWith(Instr),
+    IfClause(Instr),
+    IfThen,
+    IfElse,
+    IfArm,
+}
+
+/// Parse an instruction sequence (flat and/or folded S-expressions) until the enclosing `)` or EOF.
+priv fn Parser.parse_expr(mut p: Parser, single_folded: bool) -> Vec<Instr> fails { WatError } {
+    let instrs: Vec<Instr> = []
+    let stack: Vec<ExprLevel> = []
+
+    while true {
+        let tok: Token = p.cur()
+
+        if stack.is_empty() {
+            if tok.kind == .RParen || tok.kind == .Eof {
+                break
+            }
+            if single_folded && !instrs.is_empty() {
+                break
+            }
+        }
+
+        if tok.kind == .Eof {
+            fail p.err(tok, .UnexpectedEof, "unexpected end of file inside folded instruction")
+        }
+
+        // Directly inside `(if ...)`, sub-items must be parenthesized (`(cond)`, `(then ...)`, `(else ...)`)
+        if !stack.is_empty() {
+            let top_is_if: bool = match stack[stack.len() - 1u64] {
+                .IfClause(_) => true,
+                .IfThen => true,
+                .IfElse => true,
+                _ => false,
+            }
+            if top_is_if && tok.kind != .LParen && tok.kind != .RParen {
+                fail p.err(tok, .UnexpectedToken, "expected `(` or `)` inside folded `if`")
+            }
+        }
+
+        if tok.kind == .LParen {
+            let _ = p.expect_lparen()?
+
+            // Handle `(then ...)` and `(else ...)` inside folded `(if ...)`
+            let handled_if_arm: bool = false
+            if !stack.is_empty() {
+                let top_idx: u64 = stack.len() - 1u64
+                if stack[top_idx] is .IfClause(_) {
+                    if p.peek_kw(0u64, "then") {
+                        let _ = p.bump()
+                        let prev: ExprLevel = try { std.Vec.replace(mut stack, top_idx, .IfThen)? } catch {
+                            NotFound {} => fail p.err(tok, .UnexpectedToken, "internal parser stack error")
+                        }
+                        if prev is .IfClause(if_instr) {
+                            instrs.push(move if_instr)
+                        }
+                        stack.push(.IfArm)
+                        handled_if_arm = true
+                    }
+                } else if stack[top_idx] is .IfThen {
+                    let else_tok: Token = p.expect_kw("else")?
+                    let _ = try { std.Vec.replace(mut stack, top_idx, .IfElse)? } catch {
+                        NotFound {} => fail p.err(else_tok, .UnexpectedToken, "internal parser stack error")
+                    }
+                    instrs.push(.Else { label: .None, offset: else_tok.start })
+                    stack.push(.IfArm)
+                    handled_if_arm = true
+                } else if stack[top_idx] is .IfElse {
+                    fail p.err(p.cur(), .UnexpectedToken, "unexpected extra payload inside folded `if`")
+                }
+            }
+
+            if handled_if_arm {
+                continue
+            }
+
+            let head: Instr = p.parse_plain_instr()?
+            match head {
+                .Block(_) => {
+                    instrs.push(move head)
+                    stack.push(.EndWith(.End { label: .None, offset: tok.start }))
+                }
+                .Loop(_) => {
+                    instrs.push(move head)
+                    stack.push(.EndWith(.End { label: .None, offset: tok.start }))
+                }
+                .If(_) => {
+                    stack.push(.IfClause(move head))
+                }
+                _ => {
+                    stack.push(.EndWith(move head))
+                }
+            }
+        } else if tok.kind == .RParen {
+            let rp_tok: Token = p.expect_rparen()?
+            let level: ExprLevel = try { stack.pop()? } catch {
+                NotFound {} => fail p.err(rp_tok, .UnexpectedToken, "unexpected `)`")
+            }
+            match level {
+                .EndWith(ins) => instrs.push(move ins),
+                .IfArm => {}
+                .IfClause(_) => fail p.err(rp_tok, .UnexpectedToken, "folded `if` is missing `(then ...)`"),
+                .IfThen => instrs.push(.End { label: .None, offset: rp_tok.start }),
+                .IfElse => instrs.push(.End { label: .None, offset: rp_tok.start }),
+            }
+            if single_folded && stack.is_empty() {
+                break
+            }
+        } else {
+            if single_folded && stack.is_empty() {
+                fail p.err(tok, .UnexpectedToken, "expected folded instruction `(...)`")
+            }
+            let ins: Instr = p.parse_plain_instr()?
+            instrs.push(move ins)
+        }
+    }
+
+    instrs
+}
+
+/// Parse either `(<kw> <expr>)` or a single folded instruction `(<instr> ...)`.
+priv fn Parser.parse_wrapped_or_folded_expr(mut p: Parser, wrapper_kw: str) -> Vec<Instr> fails { WatError } {
+    if p.peek_lparen_kw(wrapper_kw) {
+        let _ = p.expect_lparen()?
+        let _ = p.expect_kw(wrapper_kw)?
+        let expr: Vec<Instr> = p.parse_expr(false)?
+        let _ = p.expect_rparen()?
+        expr
+    } else {
+        p.parse_expr(true)?
+    }
+}
+
+priv fn Parser.parse_type_def(mut p: Parser) -> TypeDef fails { WatError } {
+    let _ = p.expect_kw("type")?
+    let (id, id_offset) = p.parse_opt_id()?
+    let _ = p.expect_lparen()?
+    let _ = p.expect_kw("func")?
+    let (params, results, _) = p.parse_params_results(true)?
+    let _ = p.expect_rparen()?
+    TypeDef {
+        id,
+        id_offset,
+        func: FuncType { params, results },
+    }
+}
+
+priv fn Parser.parse_import_field(mut p: Parser) -> Import fails { WatError } {
+    let kw_tok: Token = p.expect_kw("import")?
+    let module: str = p.parse_utf8_str()?
+    let name: str = p.parse_utf8_str()?
+    let _ = p.expect_lparen()?
+    let desc_tok: Token = p.cur()
+    let (id, id_offset, kind) = if p.tok_eq_kw(desc_tok, "func") {
+        let _ = p.bump()
+        let (fid, foff) = p.parse_opt_id()?
+        let ty: TypeUse = p.parse_type_use(true)?
+        (fid, foff, ImportKind.Func(ty))
+    } else if p.tok_eq_kw(desc_tok, "table") {
+        let _ = p.bump()
+        let (tid, toff) = p.parse_opt_id()?
+        let tt: TableType = p.parse_tabletype()?
+        (tid, toff, ImportKind.Table(tt))
+    } else if p.tok_eq_kw(desc_tok, "memory") {
+        let _ = p.bump()
+        let (mid, moff) = p.parse_opt_id()?
+        let mt: MemoryType = p.parse_memtype()?
+        (mid, moff, ImportKind.Memory(mt))
+    } else if p.tok_eq_kw(desc_tok, "global") {
+        let _ = p.bump()
+        let (gid, goff) = p.parse_opt_id()?
+        let gt: GlobalType = p.parse_globaltype()?
+        (gid, goff, ImportKind.Global(gt))
+    } else {
+        fail p.err(desc_tok, .UnexpectedToken, "expected `func`, `table`, `memory`, or `global` in import")
+    }
+    let _ = p.expect_rparen()?
+    Import {
+        module,
+        name,
+        id,
+        id_offset,
+        gensym: 0u32,
+        kind,
+        offset: kw_tok.start,
+    }
+}
+
+priv fn Parser.parse_func_field(mut p: Parser) -> Func fails { WatError } {
+    let kw_tok: Token = p.expect_kw("func")?
+    let (id, id_offset) = p.parse_opt_id()?
+    let exports: Vec<str> = p.parse_inline_exports()?
+    if p.parse_opt_inline_import()? is .Some(imp) {
+        let ty: TypeUse = p.parse_type_use(true)?
+        Func {
+            id,
+            id_offset,
+            gensym: 0u32,
+            exports,
+            ty,
+            body: .Import { module: imp.0, name: imp.1 },
+            offset: kw_tok.start,
+        }
+    } else {
+        let ty: TypeUse = p.parse_type_use(true)?
+        let locals: Vec<Local> = p.parse_locals()?
+        let body: Vec<Instr> = p.parse_expr(false)?
+        Func {
+            id,
+            id_offset,
+            gensym: 0u32,
+            exports,
+            ty,
+            body: .Defined { locals, body },
+            offset: kw_tok.start,
+        }
+    }
+}
+
+priv fn Parser.parse_elem_items(mut p: Parser, ty: RefType) -> ElemPayload fails { WatError } {
+    let items: Vec<Vec<Instr>> = []
+    while p.cur().kind != .RParen {
+        items.push(p.parse_wrapped_or_folded_expr("item")?)
+    }
+    .Exprs { ty, items }
+}
+
+priv fn Parser.parse_elem_indices(mut p: Parser, force_ty: Option<RefType>) -> ElemPayload fails { WatError } {
+    let idxs: Vec<Index> = []
+    while p.cur().kind != .RParen {
+        idxs.push(p.parse_index()?)
+    }
+    match force_ty {
+        .None => .FuncIndices(idxs),
+        .Some(.FuncRef) => .FuncIndices(idxs),
+        .Some(rt) => {
+            let items: Vec<Vec<Instr>> = []
+            for idx in move idxs {
+                items.push([.RefFunc(move idx)])
+            }
+            .Exprs { ty: rt, items }
+        }
+    }
+}
+
+priv fn Parser.parse_table_field(mut p: Parser) -> Table fails { WatError } {
+    let kw_tok: Token = p.expect_kw("table")?
+    let (id, id_offset) = p.parse_opt_id()?
+    let exports: Vec<str> = p.parse_inline_exports()?
+
+    let kind: TableKind = if p.parse_opt_inline_import()? is .Some(imp) {
+        let ty: TableType = p.parse_tabletype()?
+        .Import { module: imp.0, name: imp.1, ty }
+    } else if p.peek_reftype(0u64)
+        || ((p.peek_kw(0u64, "i32") || p.peek_kw(0u64, "i64")) && p.peek_reftype(1u64))
+    {
+        let is64: bool = false
+        if p.peek_kw(0u64, "i32") {
+            let _ = p.bump()
+        } else if p.peek_kw(0u64, "i64") {
+            let _ = p.bump()
+            is64 = true
+        }
+        let elem: RefType = p.parse_reftype()?
+        let _ = p.expect_lparen()?
+        let _ = p.expect_kw("elem")?
+        let payload: ElemPayload = if p.cur().kind == .LParen {
+            p.parse_elem_items(elem)?
+        } else {
+            p.parse_elem_indices(.Some(elem))?
+        }
+        let _ = p.expect_rparen()?
+        .Inline { elem, is64, shared: false, payload }
+    } else {
+        let ty: TableType = p.parse_tabletype()?
+        .Normal(ty)
+    }
+
+    Table {
+        id,
+        id_offset,
+        gensym: 0u32,
+        exports,
+        kind,
+        offset: kw_tok.start,
+    }
+}
+
+priv fn Parser.parse_memory_field(mut p: Parser) -> Memory fails { WatError } {
+    let kw_tok: Token = p.expect_kw("memory")?
+    let (id, id_offset) = p.parse_opt_id()?
+    let exports: Vec<str> = p.parse_inline_exports()?
+
+    let kind: MemoryKind = if p.parse_opt_inline_import()? is .Some(imp) {
+        let ty: MemoryType = p.parse_memtype()?
+        .Import { module: imp.0, name: imp.1, ty }
+    } else if p.cur().kind == .LParen
+        || ((p.peek_kw(0u64, "i32") || p.peek_kw(0u64, "i64")) && p.peek(1u64).kind == .LParen)
+    {
+        let is64: bool = false
+        if p.peek_kw(0u64, "i32") {
+            let _ = p.bump()
+        } else if p.peek_kw(0u64, "i64") {
+            let _ = p.bump()
+            is64 = true
+        }
+        let _ = p.expect_lparen()?
+        let _ = p.expect_kw("data")?
+        let data: Vec<u8> = []
+        while p.cur().kind != .RParen {
+            let chunk: Vec<u8> = p.parse_bytes_str()?
+            data.push_bytes(chunk.view_of())
+        }
+        let _ = p.expect_rparen()?
+        .Inline { is64, data }
+    } else {
+        let ty: MemoryType = p.parse_memtype()?
+        .Normal(ty)
+    }
+
+    Memory {
+        id,
+        id_offset,
+        gensym: 0u32,
+        exports,
+        kind,
+        offset: kw_tok.start,
+    }
+}
+
+priv fn Parser.parse_global_field(mut p: Parser) -> Global fails { WatError } {
+    let kw_tok: Token = p.expect_kw("global")?
+    let (id, id_offset) = p.parse_opt_id()?
+    let exports: Vec<str> = p.parse_inline_exports()?
+    if p.parse_opt_inline_import()? is .Some(imp) {
+        let ty: GlobalType = p.parse_globaltype()?
+        Global {
+            id,
+            id_offset,
+            gensym: 0u32,
+            exports,
+            ty,
+            kind: .Import { module: imp.0, name: imp.1 },
+            offset: kw_tok.start,
+        }
+    } else {
+        let ty: GlobalType = p.parse_globaltype()?
+        let init: Vec<Instr> = p.parse_expr(false)?
+        Global {
+            id,
+            id_offset,
+            gensym: 0u32,
+            exports,
+            ty,
+            kind: .Defined(init),
+            offset: kw_tok.start,
+        }
+    }
+}
+
+priv fn Parser.parse_export_field(mut p: Parser) -> Export fails { WatError } {
+    let kw_tok: Token = p.expect_kw("export")?
+    let name: str = p.parse_utf8_str()?
+    let _ = p.expect_lparen()?
+    let kind_tok: Token = p.cur()
+    let kind: ExportKind = if p.tok_eq_kw(kind_tok, "func") {
+        let _ = p.bump()
+        .Func
+    } else if p.tok_eq_kw(kind_tok, "table") {
+        let _ = p.bump()
+        .Table
+    } else if p.tok_eq_kw(kind_tok, "memory") {
+        let _ = p.bump()
+        .Memory
+    } else if p.tok_eq_kw(kind_tok, "global") {
+        let _ = p.bump()
+        .Global
+    } else {
+        fail p.err(kind_tok, .UnexpectedToken, "expected `func`, `table`, `memory`, or `global` in export")
+    }
+    let index: Index = p.parse_index()?
+    let _ = p.expect_rparen()?
+    Export { name, kind, index, offset: kw_tok.start }
+}
+
+priv fn Parser.parse_elem_field(mut p: Parser) -> Elem fails { WatError } {
+    let kw_tok: Token = p.expect_kw("elem")?
+    let (id, id_offset) = p.parse_opt_id()?
+
+    let table_omitted: bool = false
+    let mode: ElemMode = if p.peek_kw(0u64, "declare") {
+        let _ = p.bump()
+        .Declared
+    } else if p.cur().kind == .Integer || (p.cur().kind == .LParen && !p.peek_reftype(0u64)) {
+        let table: Option<Index> = if p.cur().kind == .Integer {
+            table_omitted = true
+            let t_tok: Token = p.bump()
+            .Some(.Num(parse_u32_tok(p.src.view_of(), t_tok)?))
+        } else if p.peek_lparen_kw("table") {
+            let _ = p.expect_lparen()?
+            let _ = p.expect_kw("table")?
+            let tidx: Index = p.parse_index()?
+            let _ = p.expect_rparen()?
+            .Some(tidx)
+        } else {
+            table_omitted = true
+            .None
+        }
+        let offset: Vec<Instr> = p.parse_wrapped_or_folded_expr("offset")?
+        .Active { table, offset }
+    } else {
+        .Passive
+    }
+
+    let payload: ElemPayload = if p.peek_kw(0u64, "func") {
+        let _ = p.bump()
+        p.parse_elem_indices(.None)?
+    } else if p.peek_reftype(0u64) {
+        let rt: RefType = p.parse_reftype()?
+        p.parse_elem_items(rt)?
+    } else if table_omitted {
+        p.parse_elem_indices(.None)?
+    } else {
+        let rt: RefType = p.parse_reftype()?
+        p.parse_elem_items(rt)?
+    }
+
+    Elem { id, id_offset, mode, payload, offset: kw_tok.start }
+}
+
+priv fn Parser.parse_data_field(mut p: Parser) -> Data fails { WatError } {
+    let kw_tok: Token = p.expect_kw("data")?
+    let (id, id_offset) = p.parse_opt_id()?
+
+    let mode: DataMode = if p.cur().kind == .String || p.cur().kind == .RParen {
+        .Passive
+    } else {
+        let memory: Index = if p.cur().kind == .Integer {
+            let m_tok: Token = p.bump()
+            .Num(parse_u32_tok(p.src.view_of(), m_tok)?)
+        } else if p.peek_lparen_kw("memory") {
+            let _ = p.expect_lparen()?
+            let _ = p.expect_kw("memory")?
+            let midx: Index = p.parse_index()?
+            let _ = p.expect_rparen()?
+            midx
+        } else {
+            .Num(0u32)
+        }
+        let offset: Vec<Instr> = p.parse_wrapped_or_folded_expr("offset")?
+        .Active { memory, offset }
+    }
+
+    let bytes: Vec<u8> = []
+    while p.cur().kind != .RParen {
+        let chunk: Vec<u8> = p.parse_bytes_str()?
+        bytes.push_bytes(chunk.view_of())
+    }
+
+    Data { id, id_offset, mode, bytes, offset: kw_tok.start }
+}
+
+priv fn Parser.parse_module_field(mut p: Parser) -> ModuleField fails { WatError } {
+    let _ = p.expect_lparen()?
+    let tok: Token = p.cur()
+    let field: ModuleField = if p.tok_eq_kw(tok, "type") {
+        .Type(p.parse_type_def()?)
+    } else if p.tok_eq_kw(tok, "import") {
+        .Import(p.parse_import_field()?)
+    } else if p.tok_eq_kw(tok, "func") {
+        .Func(p.parse_func_field()?)
+    } else if p.tok_eq_kw(tok, "table") {
+        .Table(p.parse_table_field()?)
+    } else if p.tok_eq_kw(tok, "memory") {
+        .Memory(p.parse_memory_field()?)
+    } else if p.tok_eq_kw(tok, "global") {
+        .Global(p.parse_global_field()?)
+    } else if p.tok_eq_kw(tok, "export") {
+        .Export(p.parse_export_field()?)
+    } else if p.tok_eq_kw(tok, "start") {
+        let s_tok: Token = p.bump()
+        let index: Index = p.parse_index()?
+        .Start { index, offset: s_tok.start }
+    } else if p.tok_eq_kw(tok, "elem") {
+        .Elem(p.parse_elem_field()?)
+    } else if p.tok_eq_kw(tok, "data") {
+        .Data(p.parse_data_field()?)
+    } else {
+        fail p.err(tok, .UnexpectedToken, "expected valid module field")
+    }
+    let _ = p.expect_rparen()?
+    field
+}
+
+/// Parse a WAT UTF-8 byte slice into an unresolved `Module` AST.
+pub fn parse_wat_bytes(src: [u8], max_depth: u64) -> Module fails { WatError } {
+    let tokens: Vec<Token> = lex_tokens(src, max_depth)?
+    let p: Parser = Parser.new(src, move tokens, max_depth)
+
+    if p.cur().kind == .Eof {
+        fail p.err(p.cur(), .InvalidModule, "expected a WebAssembly module or module field")
+    }
+
+    if p.peek_lparen_kw("module") {
+        let _ = p.expect_lparen()?
+        let _ = p.expect_kw("module")?
+        let (id, _) = p.parse_opt_id()?
+        let kind: ModuleKind = if p.peek_kw(0u64, "binary") {
+            let _ = p.bump()
+            let raw: Vec<u8> = []
+            while p.cur().kind != .RParen {
+                let chunk: Vec<u8> = p.parse_bytes_str()?
+                raw.push_bytes(chunk.view_of())
+            }
+            .Binary(raw)
+        } else {
+            let fields: Vec<ModuleField> = []
+            while p.cur().kind != .RParen {
+                if p.cur().kind == .Eof {
+                    fail p.err(p.cur(), .UnexpectedEof, "unterminated `(module ...)`")
+                }
+                fields.push(p.parse_module_field()?)
+            }
+            .Text(fields)
+        }
+        let _ = p.expect_rparen()?
+        if p.cur().kind != .Eof {
+            fail p.err(p.cur(), .UnexpectedToken, "unexpected trailing tokens after module")
+        }
+        Module { id, kind }
+    } else {
+        // Abbreviated module syntax (module fields directly without outer `(module ...)` wrapper)
+        let fields: Vec<ModuleField> = []
+        while p.cur().kind != .Eof {
+            fields.push(p.parse_module_field()?)
+        }
+        if fields.is_empty() {
+            fail p.err(p.cur(), .InvalidModule, "expected at least one module field")
+        }
+        Module { id: .None, kind: .Text(fields) }
+    }
+}

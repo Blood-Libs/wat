@@ -1,0 +1,355 @@
+/// WebAssembly 1.0/2.0 Abstract Syntax Tree (AST) for `.wat` modules.
+namespace wat
+
+/// Core WebAssembly value types (`i32`, `i64`, `f32`, `f64`, `funcref`, `externref`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ValType {
+    I32,
+    I64,
+    F32,
+    F64,
+    FuncRef,
+    ExternRef,
+}
+
+/// Encode `ValType` to its canonical WebAssembly binary tag byte.
+pub fn ValType.as_byte(v: ValType) -> u8 {
+    match v {
+        .I32 => 0x7Fu8,
+        .I64 => 0x7Eu8,
+        .F32 => 0x7Du8,
+        .F64 => 0x7Cu8,
+        .FuncRef => 0x70u8,
+        .ExternRef => 0x6Fu8,
+    }
+}
+
+/// WebAssembly reference types (`funcref`, `externref`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RefType {
+    FuncRef,
+    ExternRef,
+}
+
+/// Encode `RefType` to its canonical WebAssembly binary tag byte.
+pub fn RefType.as_byte(r: RefType) -> u8 {
+    match r {
+        .FuncRef => 0x70u8,
+        .ExternRef => 0x6Fu8,
+    }
+}
+
+/// Convert a `RefType` into the corresponding `ValType`.
+pub fn RefType.to_val_type(r: RefType) -> ValType {
+    match r {
+        .FuncRef => .FuncRef,
+        .ExternRef => .ExternRef,
+    }
+}
+
+/// WebAssembly abstract heap types for `ref.null` (`func`, `extern`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HeapType {
+    Func,
+    Extern,
+}
+
+/// Encode `HeapType` to its canonical WebAssembly binary tag byte.
+pub fn HeapType.as_byte(h: HeapType) -> u8 {
+    match h {
+        .Func => 0x70u8,
+        .Extern => 0x6Fu8,
+    }
+}
+
+/// Symbolic or numeric index into a WebAssembly index space.
+/// After name resolution (`resolve_module`), every `Index` is `Index.Num`.
+@derive(Eq, Show)
+pub enum Index {
+    Num(u32),
+    Id { name: str, offset: u64 },
+    Gensym(u32),
+}
+
+/// Extract the resolved numeric `u32` index, failing if unresolved.
+pub fn Index.as_u32(idx: Index) -> u32 fails { WatError } {
+    match idx {
+        .Num(n) => n,
+        .Id { name, offset } => fail make_error_at(offset, .UnknownIdentifier, "unresolved identifier `$$$name`"),
+        .Gensym(_) => fail make_error_at(0u64, .InvalidModule, "unresolved internal symbol"),
+    }
+}
+
+/// Memory or table limits (`min`, optional `max`, `shared`, `is64`).
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub min: u64,
+    pub max: Option<u64>,
+    pub shared: bool,
+    pub is64: bool,
+}
+
+/// Function parameter with optional symbolic `$id` and value type.
+@derive(Eq, Show)
+pub struct Param {
+    pub id: Option<str>,
+    pub id_offset: u64,
+    pub ty: ValType,
+}
+
+/// WebAssembly function type signature `(param ...)* (result ...)*`.
+@derive(Eq, Show)
+pub struct FuncType {
+    pub params: Vec<Param>,
+    pub results: Vec<ValType>,
+}
+
+/// Construct an empty `FuncType` (`() -> ()`).
+pub fn FuncType.empty() -> FuncType {
+    FuncType { params: [], results: [] }
+}
+
+/// Reference to a function type via explicit `(type idx)`, inline `(param ...)(result ...)`, or both.
+@derive(Eq, Show)
+pub struct TypeUse {
+    pub index: Option<Index>,
+    pub inline: Option<FuncType>,
+    pub offset: u64,
+}
+
+/// Construct an empty `TypeUse` with no explicit index and no inline signature.
+pub fn TypeUse.empty(offset: u64) -> TypeUse {
+    TypeUse { index: .None, inline: .None, offset }
+}
+
+/// Top-level `(type [$id] (func ...))` module field.
+@derive(Eq, Show)
+pub struct TypeDef {
+    pub id: Option<str>,
+    pub id_offset: u64,
+    pub func: FuncType,
+}
+
+/// Table type (`limits` + element `RefType`).
+@derive(Copy, Eq, Show)
+pub struct TableType {
+    pub limits: Limits,
+    pub elem: RefType,
+}
+
+/// Memory type (`limits`).
+@derive(Copy, Eq, Show)
+pub struct MemoryType {
+    pub limits: Limits,
+}
+
+/// Global type (`ty` + `mutable`).
+@derive(Copy, Eq, Show)
+pub struct GlobalType {
+    pub ty: ValType,
+    pub mutable: bool,
+}
+
+/// Descriptor of an imported entity.
+@derive(Eq, Show)
+pub enum ImportKind {
+    Func(TypeUse),
+    Table(TableType),
+    Memory(MemoryType),
+    Global(GlobalType),
+}
+
+/// Top-level `(import "mod" "name" (...))` module field (or de-inlined import).
+@derive(Eq, Show)
+pub struct Import {
+    pub module: str,
+    pub name: str,
+    pub id: Option<str>,
+    pub id_offset: u64,
+    pub gensym: u32,
+    pub kind: ImportKind,
+    pub offset: u64,
+}
+
+/// Local variable declaration inside a function.
+@derive(Eq, Show)
+pub struct Local {
+    pub id: Option<str>,
+    pub id_offset: u64,
+    pub ty: ValType,
+}
+
+/// Function definition body: either an inline import or local body + instructions.
+@derive(Eq, Show)
+pub enum FuncBody {
+    Import { module: str, name: str },
+    Defined { locals: Vec<Local>, body: Vec<Instr> },
+}
+
+/// Top-level `(func ...)` module field.
+@derive(Eq, Show)
+pub struct Func {
+    pub id: Option<str>,
+    pub id_offset: u64,
+    pub gensym: u32,
+    pub exports: Vec<str>,
+    pub ty: TypeUse,
+    pub body: FuncBody,
+    pub offset: u64,
+}
+
+/// Table definition kind: inline import, normal limits, or inline `(elem ...)`.
+@derive(Eq, Show)
+pub enum TableKind {
+    Import { module: str, name: str, ty: TableType },
+    Normal(TableType),
+    Inline { elem: RefType, is64: bool, shared: bool, payload: ElemPayload },
+}
+
+/// Top-level `(table ...)` module field.
+@derive(Eq, Show)
+pub struct Table {
+    pub id: Option<str>,
+    pub id_offset: u64,
+    pub gensym: u32,
+    pub exports: Vec<str>,
+    pub kind: TableKind,
+    pub offset: u64,
+}
+
+/// Memory definition kind: inline import, normal limits, or inline `(data ...)`.
+@derive(Eq, Show)
+pub enum MemoryKind {
+    Import { module: str, name: str, ty: MemoryType },
+    Normal(MemoryType),
+    Inline { is64: bool, data: Vec<u8> },
+}
+
+/// Top-level `(memory ...)` module field.
+@derive(Eq, Show)
+pub struct Memory {
+    pub id: Option<str>,
+    pub id_offset: u64,
+    pub gensym: u32,
+    pub exports: Vec<str>,
+    pub kind: MemoryKind,
+    pub offset: u64,
+}
+
+/// Global definition kind: inline import or constant initializer expression.
+@derive(Eq, Show)
+pub enum GlobalKind {
+    Import { module: str, name: str },
+    Defined(Vec<Instr>),
+}
+
+/// Top-level `(global ...)` module field.
+@derive(Eq, Show)
+pub struct Global {
+    pub id: Option<str>,
+    pub id_offset: u64,
+    pub gensym: u32,
+    pub exports: Vec<str>,
+    pub ty: GlobalType,
+    pub kind: GlobalKind,
+    pub offset: u64,
+}
+
+/// Export descriptor kind.
+@derive(Copy, Eq, Show)
+pub enum ExportKind {
+    Func,
+    Table,
+    Memory,
+    Global,
+}
+
+/// Encode `ExportKind` to its canonical WebAssembly binary tag byte.
+pub fn ExportKind.as_byte(k: ExportKind) -> u8 {
+    match k {
+        .Func => 0x00u8,
+        .Table => 0x01u8,
+        .Memory => 0x02u8,
+        .Global => 0x03u8,
+    }
+}
+
+/// Top-level `(export "name" (kind idx))` module field.
+@derive(Eq, Show)
+pub struct Export {
+    pub name: str,
+    pub kind: ExportKind,
+    pub index: Index,
+    pub offset: u64,
+}
+
+/// Element segment mode: passive, declarative, or active.
+@derive(Eq, Show)
+pub enum ElemMode {
+    Passive,
+    Declared,
+    Active { table: Option<Index>, offset: Vec<Instr> },
+}
+
+/// Element segment payload: function indices or constant expressions.
+@derive(Eq, Show)
+pub enum ElemPayload {
+    FuncIndices(Vec<Index>),
+    Exprs { ty: RefType, items: Vec<Vec<Instr>> },
+}
+
+/// Top-level `(elem ...)` module field.
+@derive(Eq, Show)
+pub struct Elem {
+    pub id: Option<str>,
+    pub id_offset: u64,
+    pub mode: ElemMode,
+    pub payload: ElemPayload,
+    pub offset: u64,
+}
+
+/// Data segment mode: passive or active.
+@derive(Eq, Show)
+pub enum DataMode {
+    Passive,
+    Active { memory: Index, offset: Vec<Instr> },
+}
+
+/// Top-level `(data ...)` module field.
+@derive(Eq, Show)
+pub struct Data {
+    pub id: Option<str>,
+    pub id_offset: u64,
+    pub mode: DataMode,
+    pub bytes: Vec<u8>,
+    pub offset: u64,
+}
+
+/// A single field inside a WebAssembly text module.
+@derive(Eq, Show)
+pub enum ModuleField {
+    Type(TypeDef),
+    Import(Import),
+    Func(Func),
+    Table(Table),
+    Memory(Memory),
+    Global(Global),
+    Export(Export),
+    Start { index: Index, offset: u64 },
+    Elem(Elem),
+    Data(Data),
+}
+
+/// Representation of a parsed module: either text AST fields or `(module binary ...)` raw bytes.
+@derive(Eq, Show)
+pub enum ModuleKind {
+    Text(Vec<ModuleField>),
+    Binary(Vec<u8>),
+}
+
+/// Parsed WebAssembly module.
+@derive(Eq, Show)
+pub struct Module {
+    pub id: Option<str>,
+    pub kind: ModuleKind,
+}
