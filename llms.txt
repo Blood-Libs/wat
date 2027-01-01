@@ -1,0 +1,29 @@
+# wat (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) WebAssembly Text Format (.wat) lexer, S-expression parser, folded desugaring, identifier resolver, and .wasm binary assembler
+
+- Version: v0.1.0
+- Package name: wat
+- Install: `blood pkg add github:Blood-Libs/wat@v0.1.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/wat
+- Docs: https://blood-libs.github.io/wat/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.658 ms vs Rust 1.504 ms (2.29x Rust/Blood)
+- WASM32: Blood 1.355 ms vs Rust 2.006 ms
+- Native ELF: Blood 435.1 KiB vs Rust 1022.9 KiB (-57%)
+- Peak RSS: Blood 2184 KiB vs Rust 2720 KiB (-20%)
+
+## Modules (8 source files, 6057 LOC, 31 pub fn)
+- `ast.blood` (355 LOC, 0 pub fn, 33 pub types)
+- `encode.blood` (719 LOC, 8 pub fn, 0 pub types)
+- `error.blood` (79 LOC, 1 pub fn, 2 pub types)
+- `instr.blood` (627 LOC, 2 pub fn, 10 pub types)
+- `lexer.blood` (1143 LOC, 12 pub fn, 3 pub types)
+- `parser.blood` (1143 LOC, 1 pub fn, 0 pub types)
+- `resolve.blood` (988 LOC, 1 pub fn, 0 pub types)
+- `wat.blood` (96 LOC, 6 pub fn, 1 pub types)
